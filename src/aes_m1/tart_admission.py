@@ -51,7 +51,7 @@ class StagedBaseReceipt:
     owner_uid: int
     directory_mode: int
     base_name: str
-    platform: tuple[str, str]
+    platform: tuple[str, str] | None
     network: NetworkProfile | None
     separate_guest_agent: bool
     staged_locally: bool
@@ -89,7 +89,7 @@ def _reserved_workspace(state: FixtureState, expected: VerifiedNativeInputs) -> 
     return expected.private_parent / expected.lease.name
 
 
-def validate_staged_base(
+def _validate_local_base(
     state: FixtureState,
     expected: VerifiedNativeInputs,
     receipt: StagedBaseReceipt | None,
@@ -107,12 +107,25 @@ def validate_staged_base(
         or (receipt.owner_uid, receipt.directory_mode) != (expected.owner_uid, 0o700)
         or receipt.base_name != expected.base_name
         or receipt.staged_locally is not True
+    ):
+        raise _refused()
+    return StagedBaseMatch(expected.lease, workspace, expected.base_name)
+
+
+def validate_staged_base(
+    state: FixtureState,
+    expected: VerifiedNativeInputs,
+    receipt: StagedBaseReceipt | None,
+) -> StagedBaseMatch:
+    match = _validate_local_base(state, expected, receipt)
+    if (
+        receipt is None
         or receipt.platform != ("Darwin", "arm64")
         or receipt.network is not NetworkProfile.PRIVATE_DISCARD
         or receipt.separate_guest_agent is not True
     ):
         raise _refused()
-    return StagedBaseMatch(expected.lease, workspace, expected.base_name)
+    return match
 
 
 @dataclass(frozen=True)
@@ -125,6 +138,8 @@ class ObservedPreStagedBase:
     official_signature_verified: bool
     archive_digest: str
     operator_provenance_verified: bool
+    base_directory_identity: tuple[int, int] | None = None
+    observed_manifest_digest: str | None = None
 
 
 class PreStagedEvidenceSource(Protocol):
@@ -133,12 +148,12 @@ class PreStagedEvidenceSource(Protocol):
     def inspect(self, workspace: Path, tart_path: Path) -> ObservedPreStagedBase | None: ...
 
 
-def inspect_pre_staged_base(
+def _observe_pre_staged_base(
     state: FixtureState,
     expected: VerifiedNativeInputs,
     approved_archive_digest: str | None,
-    source: PreStagedEvidenceSource | None = None,
-) -> StagedBaseMatch:
+    source: PreStagedEvidenceSource | None,
+) -> ObservedPreStagedBase:
     """Check injected pre-staged evidence; no default verifier or native execution.
 
     The trusted caller separately authorizes the source and archive. A reservation
@@ -164,4 +179,54 @@ def inspect_pre_staged_base(
         or evidence.operator_provenance_verified is not True
     ):
         raise _refused()
+    return evidence
+
+
+@dataclass(frozen=True)
+class PrebootMatch:
+    local: StagedBaseMatch
+    tart_path: Path
+    tart_digest: str
+    owner_uid: int
+    directory_identity: tuple[int, int]
+    base_directory_identity: tuple[int, int]
+    upstream_digest: str
+
+    @property
+    def workspace(self) -> Path:
+        return self.local.workspace
+
+
+def inspect_preboot(
+    state: FixtureState,
+    expected: VerifiedNativeInputs,
+    approved_archive_digest: str | None,
+    source: PreStagedEvidenceSource | None = None,
+) -> PrebootMatch:
+    """Establish local provenance and ownership, never guest or network facts."""
+    evidence = _observe_pre_staged_base(state, expected, approved_archive_digest, source)
+    local = _validate_local_base(state, expected, evidence.staged)
+    base_identity = evidence.base_directory_identity
+    if (
+        evidence.directory_identity is None
+        or base_identity is None
+        or len(base_identity) != 2
+        or any(type(value) is not int or value <= 0 for value in base_identity)
+        or base_identity == evidence.directory_identity
+        or evidence.observed_manifest_digest != expected.upstream_digest
+    ):
+        raise _refused()
+    return PrebootMatch(
+        local, expected.tart_path, expected.tart_digest, expected.owner_uid,
+        evidence.directory_identity, base_identity, expected.upstream_digest,
+    )
+
+
+def inspect_pre_staged_base(
+    state: FixtureState,
+    expected: VerifiedNativeInputs,
+    approved_archive_digest: str | None,
+    source: PreStagedEvidenceSource | None = None,
+) -> StagedBaseMatch:
+    evidence = _observe_pre_staged_base(state, expected, approved_archive_digest, source)
     return validate_staged_base(state, expected, evidence.staged)
