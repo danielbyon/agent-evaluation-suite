@@ -1,0 +1,17 @@
+schema_version = "1.4"
+artifacts = []
+
+[metadata]
+required_guest_os = "Darwin"
+required_guest_arch = "arm64"
+suite_case = "native-swift-controls"
+
+[environment]
+network_mode = "no-network"
+
+[agent]
+network_mode = "no-network"
+
+[verifier]
+environment_mode = "shared"
+network_mode = "no-network"
