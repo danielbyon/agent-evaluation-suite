@@ -12,7 +12,7 @@ from aes_m1.tart_admission import (
 )
 
 
-class TartAdmissionTests(unittest.TestCase):
+class AdmissionFixture(unittest.TestCase):
     def setUp(self):
         self.state = FixtureState()
         self.lease = self.state.allocate("aes-m1-trial-" + "1" * 32)
@@ -42,6 +42,9 @@ class TartAdmissionTests(unittest.TestCase):
             staged_locally=True,
         )
 
+
+
+class TartAdmissionTests(AdmissionFixture):
     def assert_refused(self, receipt):
         with self.assertRaisesRegex(StageError, "native_preflight") as cm:
             validate_staged_base(self.state, self.expected, receipt)
@@ -103,3 +106,82 @@ class TartAdmissionTests(unittest.TestCase):
         receipt = replace(self.receipt, workspace=default / self.lease.name)
         with self.assertRaisesRegex(StageError, "native_preflight"):
             validate_staged_base(self.state, expected, receipt)
+
+
+class PreStagedEvidenceTests(AdmissionFixture):
+    def setUp(self):
+        super().setUp()
+        from aes_m1.tart_admission import ObservedPreStagedBase
+
+        self.archive = "sha256:" + "4" * 64
+        self.observation = ObservedPreStagedBase(
+            staged=self.receipt,
+            allocation=self.lease,
+            directory_identity=(10, 41),
+            official_signature_verified=True,
+            archive_digest=self.archive,
+            operator_provenance_verified=True,
+        )
+        self.calls = []
+
+    def inspect(self, workspace, tart_path):
+        self.calls.append((workspace, tart_path))
+        return self.observation
+
+    def match(self):
+        from aes_m1.tart_admission import inspect_pre_staged_base
+
+        return inspect_pre_staged_base(self.state, self.expected, self.archive, self)
+
+    def test_trusted_provider_observes_exact_reserved_workspace_and_launcher_once(self):
+        result = self.match()
+        self.assertEqual(self.calls, [(self.receipt.workspace, self.expected.tart_path)])
+        self.assertIs(result.lease, self.lease)
+        self.assertEqual(result.cleanup, "not_attempted")
+
+    def test_reservation_and_self_asserted_receipt_do_not_prove_local_allocation(self):
+        valid = self.observation
+        for fields in (
+            {"allocation": None},
+            {"allocation": FixtureState().allocate(self.lease.name)},
+            {"directory_identity": None},
+            {"staged": replace(self.receipt, workspace=Path("/synthetic/unreserved"))},
+        ):
+            with self.subTest(fields=fields):
+                self.observation = replace(valid, **fields)
+                with self.assertRaisesRegex(StageError, "native_preflight"):
+                    self.match()
+        self.assertEqual(len(self.calls), 4)
+
+    def test_signature_and_operator_archive_provenance_must_both_be_verified(self):
+        valid = self.observation
+        for fields in (
+            {"official_signature_verified": False},
+            {"archive_digest": self.expected.upstream_digest},
+            {"operator_provenance_verified": False},
+        ):
+            with self.subTest(fields=fields):
+                self.observation = replace(valid, **fields)
+                with self.assertRaisesRegex(StageError, "native_preflight"):
+                    self.match()
+
+    def test_no_provider_unverified_archive_or_default_workspace_never_observes(self):
+        from aes_m1.tart_admission import inspect_pre_staged_base
+
+        for expected, archive, source in (
+            (self.expected, self.archive, None),
+            (self.expected, None, self),
+            (replace(self.expected, private_parent=Path("/synthetic/.tart")), self.archive, self),
+        ):
+            with self.assertRaisesRegex(StageError, "native_preflight"):
+                inspect_pre_staged_base(self.state, expected, archive, source)
+        self.assertEqual(self.calls, [])
+        with self.assertRaisesRegex(StageError, "native_tart_unavailable"):
+            admit_real_tart()
+
+    def test_missing_local_evidence_does_not_retry_or_select_another_workspace(self):
+        self.observation = None
+        with self.assertRaisesRegex(StageError, "native_preflight") as cm:
+            self.match()
+        self.assertEqual(cm.exception.cleanup, "not_attempted")
+        self.assertEqual(self.calls, [(self.receipt.workspace, self.expected.tart_path)])

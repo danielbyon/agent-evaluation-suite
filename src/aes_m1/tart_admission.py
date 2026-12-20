@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 import re
+from typing import Protocol
 
 from .native_swift import _BASE_NAME, FixtureLease, FixtureState, StageError
 from .tart import TART_REVISION, TART_VERSION
@@ -64,22 +65,17 @@ class StagedBaseMatch:
     cleanup: str = "not_attempted"
 
 
-def validate_staged_base(
-    state: FixtureState,
-    expected: VerifiedNativeInputs,
-    receipt: StagedBaseReceipt | None,
-) -> StagedBaseMatch:
-    """Compare one receipt against independently verified inputs. Never retry."""
+def _refused() -> StageError:
+    return StageError("native_preflight", cleanup="not_attempted")
+
+
+def _reserved_workspace(state: FixtureState, expected: VerifiedNativeInputs) -> Path:
     try:
         state.require(expected.lease)
     except StageError as exc:
-        raise StageError("native_preflight", cleanup="not_attempted") from exc
-
-    workspace = expected.private_parent / expected.lease.name
+        raise _refused() from exc
     if (
-        receipt is None
-        or receipt.lease is not expected.lease
-        or not all(
+        not all(
             path.anchor == "/" and len(path.parts) > 1 and ".." not in path.parts
             for path in (expected.tart_path, expected.private_parent)
         )
@@ -88,6 +84,21 @@ def validate_staged_base(
         or not _BASE_NAME.fullmatch(expected.base_name)
         or not _DIGEST.fullmatch(expected.tart_digest)
         or not _DIGEST.fullmatch(expected.upstream_digest)
+    ):
+        raise _refused()
+    return expected.private_parent / expected.lease.name
+
+
+def validate_staged_base(
+    state: FixtureState,
+    expected: VerifiedNativeInputs,
+    receipt: StagedBaseReceipt | None,
+) -> StagedBaseMatch:
+    """Compare one receipt against independently verified inputs. Never retry."""
+    workspace = _reserved_workspace(state, expected)
+    if (
+        receipt is None
+        or receipt.lease is not expected.lease
         or receipt.tart_path != expected.tart_path
         or (receipt.tart_version, receipt.tart_revision) != (TART_VERSION, TART_REVISION)
         or receipt.tart_digest != expected.tart_digest
@@ -100,5 +111,57 @@ def validate_staged_base(
         or receipt.network is not NetworkProfile.PRIVATE_DISCARD
         or receipt.separate_guest_agent is not True
     ):
-        raise StageError("native_preflight", cleanup="not_attempted")
+        raise _refused()
     return StagedBaseMatch(expected.lease, workspace, expected.base_name)
+
+
+@dataclass(frozen=True)
+class ObservedPreStagedBase:
+    """Facts established by the trusted host source, never by task input."""
+
+    staged: StagedBaseReceipt
+    allocation: FixtureLease | None
+    directory_identity: tuple[int, int] | None
+    official_signature_verified: bool
+    archive_digest: str
+    operator_provenance_verified: bool
+
+
+class PreStagedEvidenceSource(Protocol):
+    """Read only the exact authorized local inputs; never acquire a missing base."""
+
+    def inspect(self, workspace: Path, tart_path: Path) -> ObservedPreStagedBase | None: ...
+
+
+def inspect_pre_staged_base(
+    state: FixtureState,
+    expected: VerifiedNativeInputs,
+    approved_archive_digest: str | None,
+    source: PreStagedEvidenceSource | None = None,
+) -> StagedBaseMatch:
+    """Check injected pre-staged evidence; no default verifier or native execution.
+
+    The trusted caller separately authorizes the source and archive. A reservation
+    or a matching receipt does not prove an actual local allocation. The source
+    must independently bind the stable directory identity to the same owned lease,
+    verify the launcher signature, and establish archive-to-image provenance.
+    """
+    workspace = _reserved_workspace(state, expected)
+    if source is None or approved_archive_digest is None or not _DIGEST.fullmatch(approved_archive_digest):
+        raise _refused()
+    try:
+        evidence = source.inspect(workspace, expected.tart_path)
+    except OSError as exc:
+        raise _refused() from exc
+    if (
+        evidence is None
+        or evidence.allocation is not expected.lease
+        or evidence.directory_identity is None
+        or len(evidence.directory_identity) != 2
+        or any(type(value) is not int or value <= 0 for value in evidence.directory_identity)
+        or evidence.official_signature_verified is not True
+        or evidence.archive_digest != approved_archive_digest
+        or evidence.operator_provenance_verified is not True
+    ):
+        raise _refused()
+    return validate_staged_base(state, expected, evidence.staged)
