@@ -44,6 +44,9 @@ Evaluation material whose disclosure would violate confidentiality, expose expec
 **Cost per Successful Attempt**:
 Total actual cost of all attempts in the declared comparison divided by the number of successful attempts; undefined if no attempt succeeds.
 
+**Cost per Successful Planned Slot**:
+Total actual campaign expenditure divided by the number of successful planned slots; undefined if no planned slot succeeds. This is the primary campaign monetary metric (Q77). Include all known charges, such as shared infrastructure, recovery, failed or interrupted attempts, and retries, whether or not they can be attributed to an attempt. Report unknown costs as unknown, not zero, and do not double-count provider and proxy telemetry.
+
 **Experiment Manifest**:
 The versioned identity and declared conditions of an experiment, including its corpus, configurations, environment, applicable policy and scoring protocol.
 
