@@ -54,10 +54,16 @@ async def _blocking(operation: Callable[[], T]) -> T:
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        try:
-            await worker
-        finally:
-            raise
+        # Later cancellation must not cancel the thread's task or let cleanup
+        # overlap it. Worker failures still take precedence over cancellation.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        if not worker.cancelled():
+            worker.result()
+        raise
 
 
 class TartEnvironment(BaseEnvironment):

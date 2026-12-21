@@ -43,6 +43,54 @@ class HarborNativeTests(unittest.TestCase):
 
 
 @unittest.skipUnless(find_spec("harbor"), "pinned Harbor runtime is not installed locally")
+class HarborWorkerCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def _cancel_twice(self, worker_error=None):
+        from aes_m1.harbor import _blocking
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def inert_worker(_operation):
+            started.set()
+            await release.wait()
+            finished.set()
+            if worker_error is not None:
+                raise worker_error
+            return 7
+
+        with patch("aes_m1.harbor.asyncio.to_thread", side_effect=inert_worker):
+            outer = asyncio.create_task(_blocking(lambda: None))
+            await started.wait()
+            try:
+                outer.cancel("original cancellation")
+                await asyncio.sleep(0)
+                outer.cancel("later cancellation")
+                await asyncio.sleep(0)
+                self.assertFalse(outer.done(), "the lifecycle escaped before the worker finished")
+                self.assertFalse(finished.is_set())
+                release.set()
+                if worker_error is None:
+                    with self.assertRaisesRegex(asyncio.CancelledError, "original cancellation"):
+                        await outer
+                else:
+                    with self.assertRaises(StageError) as stopped:
+                        await outer
+                    self.assertIs(stopped.exception, worker_error)
+                    self.assertEqual(stopped.exception.cleanup, "unverified")
+                self.assertTrue(finished.is_set())
+            finally:
+                release.set()
+                await asyncio.gather(outer, return_exceptions=True)
+
+    async def test_repeated_cancellation_waits_for_worker_then_propagates_original(self):
+        await self._cancel_twice()
+
+    async def test_repeated_cancellation_cannot_hide_worker_cleanup_uncertainty(self):
+        await self._cancel_twice(StageError("cleanup", cleanup="unverified"))
+
+
+@unittest.skipUnless(find_spec("harbor"), "pinned Harbor runtime is not installed locally")
 class OwnedHostHarborTests(LocalObservationFixture):
     def setUp(self):
         super().setUp()
