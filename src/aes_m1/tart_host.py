@@ -151,7 +151,10 @@ class _OwnedHostObservation:
         p, r = self._p, self._receipt
         if uid != p.owner_uid or uid != os.geteuid() or uid == 0:
             raise ValueError("requires the dedicated owned account")
-        for path in (p.workspace, p.tart_path, r.manifest):
+        same_root = r.private_root == p.workspace
+        if not same_root and r.private_root not in p.workspace.parents:
+            raise ValueError("outside provision root")
+        for path in (p.tart_path, r.manifest):
             if r.private_root not in path.parents:
                 raise ValueError("outside provision root")
         if p.workspace not in r.manifest.parents:
@@ -161,6 +164,7 @@ class _OwnedHostObservation:
             if (
                 any(not _owned(info, uid) or stat.S_IMODE(info.st_mode) != 0o700 for info in (a, b))
                 or _id(b) != p.directory_identity
+                or (same_root and _id(a) != _id(b))
             ):
                 raise ValueError("unrecognized private workspace")
 

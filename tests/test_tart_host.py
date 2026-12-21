@@ -285,3 +285,54 @@ class LocalObservationTests(LocalObservationFixture):
             with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
                 pass
         self.assertEqual(cm.exception.cleanup, "unverified")
+
+    def workspace_root_observer(self):
+        from dataclasses import replace
+
+        launcher = self.workspace / "tart"
+        launcher.write_bytes(self.binary.read_bytes())
+        launcher.chmod(0o700)
+        self.preboot.tart_path = launcher
+        self.receipt = replace(
+            self.receipt, private_root=self.workspace,
+            archive_launcher=_FileStamp.from_stat(launcher.stat()),
+        )
+        return _OwnedHostObservation(self.preboot, self.receipt), launcher
+
+    def test_same_private_directory_can_be_root_and_workspace(self):
+        observer, launcher = self.workspace_root_observer()
+        self.assertTrue(observer.launcher_matches(launcher, self.launcher_digest, self.uid))
+        self.assertEqual(
+            observer.staged_base_identity(self.base, self.uid),
+            (self.preboot.base_directory_identity, self.digest),
+        )
+        self.assertFalse(observer.launcher_matches(launcher, self.launcher_digest, self.uid + 1))
+        self.workspace.chmod(0o750)
+        self.assertFalse(observer.launcher_matches(launcher, self.launcher_digest, self.uid))
+        self.assertIsNone(observer.staged_base_identity(self.base, self.uid))
+
+    def test_same_root_requires_strict_descendants_and_matching_open_identity(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        import aes_m1.tart_host as module
+
+        observer, launcher = self.workspace_root_observer()
+        sibling = self.workspace.parent / "sibling"
+        sibling.mkdir(mode=0o700)
+        outside_manifest = sibling / "original-manifest.json"
+        outside_manifest.write_bytes(self.manifest.read_bytes())
+        outside = _OwnedHostObservation(self.preboot, replace(self.receipt, manifest=outside_manifest))
+        self.assertIsNone(outside.staged_base_identity(self.base, self.uid))
+
+        outside = _OwnedHostObservation(self.preboot, replace(self.receipt, private_root=sibling))
+        self.assertFalse(outside.launcher_matches(launcher, self.launcher_digest, self.uid))
+        self.preboot.tart_path = self.binary
+        self.assertFalse(observer.launcher_matches(self.binary, self.launcher_digest, self.uid))
+        self.preboot.tart_path = launcher
+
+        actual_directory = module._directory
+        with patch.object(module, "_directory", side_effect=[
+            actual_directory(sibling), actual_directory(self.workspace),
+        ]):
+            self.assertFalse(observer.launcher_matches(launcher, self.launcher_digest, self.uid))
