@@ -12,12 +12,11 @@ that the pinned Harbor/Tart combination has been qualified.
   is not a platform observation. This task explicitly requires and observes
   Darwin arm64 and a non-root UID inside the guest.
 - [Tart 2.43.0](https://github.com/openai/tart/tree/666e1bdd27a0201e7a0b1fc5c9457d4ed68a20d3)
-  is represented by typed local command plans only. There is no native Tart
-  executor, state-directory input or executable input in this slice. The offline
-  fake has a fresh in-memory allocator that issues an exclusive capability only
-  after allocation. Existing, substituted or partially allocated names without
-  proof of ownership never receive a stop or delete. This does not establish
-  native isolation, provenance, no-route behavior or guest-agent availability.
+  has a private host adapter behind a closed native admission entry point. The
+  tests compose the adapter and Harbor with synthetic staging evidence and
+  mocked processes. Names are reserved before cloning; stop or delete require
+  positive ownership. Unverified cleanup blocks reuse of the workspace. These
+  checks do not establish native provenance, isolation or guest-agent availability.
 - The fixed public Swift fixtures are not executed on the host. The guest
   command verifies the required SDK, uses private writable paths and distinguishes
   compiler rejection from provisioning, transport, receipt and cleanup errors.

@@ -10,7 +10,7 @@ import unittest
 from aes_m1.tart_host import _FileStamp, _OwnedHostObservation, _ProvisionedFiles
 
 
-class LocalObservationTests(unittest.TestCase):
+class LocalObservationFixture(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -48,6 +48,8 @@ class LocalObservationTests(unittest.TestCase):
         self.receipt = receipt
         self.observer = _OwnedHostObservation(self.preboot, receipt)
 
+
+class LocalObservationTests(LocalObservationFixture):
     def test_observes_only_the_verified_exact_launcher_and_base(self):
         self.assertTrue(self.observer.launcher_matches(self.binary, self.launcher_digest, self.uid))
         self.assertEqual(
