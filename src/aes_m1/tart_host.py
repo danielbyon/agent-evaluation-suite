@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
 import os
@@ -16,6 +17,7 @@ import selectors
 import socket
 import stat
 import subprocess
+import sys
 import time
 
 from .native_swift import _TRIAL_NAME, FixtureState, StageError
@@ -140,6 +142,77 @@ def _sha(fd: int, original: _FileStamp, maximum: int) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def _force_clone_file(source: int, destination: int, name: str) -> None:
+    # Darwin's fclonefileat either shares APFS blocks or fails; it has no
+    # byte-copy fallback. Neither descriptor needs to be resolved by pathname.
+    if sys.platform != "darwin":
+        raise OSError(errno.ENOTSUP, "forced clone requires Darwin")
+    import ctypes
+
+    try:
+        clone = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).fclonefileat
+    except (OSError, AttributeError) as exc:
+        raise OSError(errno.ENOTSUP, "forced clone is unavailable") from exc
+    clone.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+    clone.restype = ctypes.c_int
+    if clone(source, destination, os.fsencode(name), 0) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+@contextmanager
+def _force_clone_flat(source, parent, name, uid, expected_id, expected_files, clone_file, deadline):
+    """Create only the three standalone files, in an exclusively new directory."""
+    info, placement = os.fstat(source), os.fstat(parent)
+    if (
+        not _owned(info, uid) or not _owned(placement, uid)
+        or _id(info) != expected_id or info.st_dev != placement.st_dev
+        or not _standalone_fresh(source)
+        or not name or name in (".", "..") or "/" in name
+        or time.monotonic() >= deadline
+    ):
+        raise ValueError("unrecognized clone source or destination")
+    with ExitStack() as stack:
+        files = [stack.enter_context(_file(source, member, uid)) for member in _BASE_FILES]
+        if tuple(stamp for _, stamp in files) != expected_files:
+            raise ValueError("clone source no longer matches receipt")
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+        target = os.open(name, _DIRECTORY, dir_fd=parent)
+        stack.callback(os.close, target)
+        owned_target = os.fstat(target)
+        placed = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (
+            not _owned(owned_target, uid) or stat.S_IMODE(owned_target.st_mode) != 0o700
+            or _id(owned_target) != _id(placed) or owned_target.st_dev != info.st_dev
+        ):
+            raise ValueError("clone destination identity changed")
+        created_files = []
+        for member, (asset, stamp) in zip(_BASE_FILES, files, strict=True):
+            if time.monotonic() >= deadline or not _stable(source, member, asset, stamp):
+                raise ValueError("clone source changed or exceeded deadline")
+            clone_file(asset, target, member)
+            created, copy = stack.enter_context(_file(target, member, uid))
+            if (
+                copy.device != stamp.device or copy.inode == stamp.inode or copy.size != stamp.size
+                or not _stable(target, member, created, copy)
+            ):
+                raise ValueError("unexpected clone member")
+            created_files.append((created, copy))
+        # The caller observes the allocation while all three destination
+        # descriptors are still open. A directory match alone grants no lease.
+        yield _id(owned_target)
+        if (
+            time.monotonic() >= deadline or not _standalone_fresh(source)
+            or _id(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _id(owned_target)
+            or any(not _stable(source, member, asset, stamp)
+                   for member, (asset, stamp) in zip(_BASE_FILES, files, strict=True))
+            or set(os.listdir(target)) != set(_BASE_FILES)
+            or any(not _stable(target, member, created, copy)
+                   for member, (created, copy) in zip(_BASE_FILES, created_files, strict=True))
+        ):
+            raise ValueError("clone did not remain in custody")
+
+
 class _OwnedHostObservation:
     """Only an observation subset of _HostTartOps; no allocation or process methods."""
 
@@ -231,9 +304,10 @@ class _OwnedHostObservation:
 class _OwnedTartOps(_OwnedHostObservation):
     """An opt-in owned host adapter. No shipped entry point constructs it."""
 
-    def __init__(self, preboot, receipt, *, state=None, spawn=subprocess.Popen):
+    def __init__(self, preboot, receipt, *, state=None, spawn=subprocess.Popen, clone_file=_force_clone_file):
         super().__init__(preboot, receipt)
         self._spawn, self._state = spawn, state
+        self._clone_file = clone_file
         self._lock = None
         self._attempted = False
         self._target = None
@@ -442,32 +516,25 @@ class _OwnedTartOps(_OwnedHostObservation):
             or self.staged_base_identity(self._base, self._p.owner_uid) is None
         ):
             raise StageError("provisioning")
-        environment = self._env(env)
+        self._env(env)
+        if not 0 < timeout <= 120 or not 0 < limit <= 4096:
+            raise StageError("provisioning")
         self._attempted = True
-        # Persist before the first possible mutation. Only positive cleanup
-        # of this allocation can clear it; a reaped child alone cannot.
+        # Do not retry a partial forced clone or transfer its cleanup authority.
         self._guard(True)
-        result = self._capture(argv, environment, timeout, limit)
-        if result.returncode:
-            return result, None
-        self._active()
         try:
-            with ExitStack() as stack:
-                base = stack.enter_context(_directory(target))
-                stat_result = os.fstat(base)
-                if not _owned(stat_result, self._p.owner_uid) or not _standalone_fresh(base):
-                    return result, None
-                for member in _BASE_FILES:
-                    asset_fd, stamp = stack.enter_context(_file(base, member, self._p.owner_uid))
-                    if not _stable(base, member, asset_fd, stamp):
-                        return result, None
-                observed = _id(stat_result)
-                if self.identity(target, "directory", self._p.owner_uid) != observed:
-                    return result, None
-        except (OSError, ValueError):
-            return result, None
+            with _directory(self._base) as source, _directory(target.parent) as parent:
+                with _force_clone_flat(
+                    source, parent, target.name, self._p.owner_uid, self._p.base_directory_identity,
+                    self._receipt.base_files, self._clone_file, time.monotonic() + timeout,
+                ) as observed:
+                    self._active()
+                    if self.identity(target, "directory", self._p.owner_uid) != observed:
+                        raise ValueError("clone destination changed")
+        except (OSError, ValueError, StageError) as exc:
+            raise StageError("provisioning", cleanup="unverified") from exc
         self._target, self._allocated = target, observed
-        return result, observed
+        return subprocess.CompletedProcess(argv, 0, "", ""), observed
 
     @staticmethod
     def _anonymous_datagram(fd):

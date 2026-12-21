@@ -19,7 +19,7 @@ from aes_m1.tart_admission import (
 )
 from aes_m1.tart_host import _OwnedTartOps
 from test_native_swift import BASE, TRIAL, IDENTITY, METADATA, FakeTart
-from test_tart_host import LocalObservationFixture
+from test_tart_host import LocalObservationFixture, _synthetic_clone_file
 
 
 @unittest.skipUnless(find_spec("harbor"), "pinned Harbor runtime is not installed locally")
@@ -84,7 +84,13 @@ class OwnedHostHarborTests(LocalObservationFixture):
 
         child.wait.side_effect = wait
         self.spawn.return_value = child
-        host = _OwnedTartOps(preboot, self.receipt, state=self.state, spawn=self.spawn)
+        def clone_file(source, destination, name):
+            if name == "disk.img":
+                self.calls.append(("clone", (self.base.name, trial_name)))
+            _synthetic_clone_file(source, destination, name)
+
+        host = _OwnedTartOps(preboot, self.receipt, state=self.state, spawn=self.spawn,
+                             clone_file=clone_file)
         target = self.base.parent / trial_name
         original_identity = host.identity
 
@@ -99,11 +105,6 @@ class OwnedHostHarborTests(LocalObservationFixture):
             output = ""
             if operation == "list":
                 output = self.base.name + "\n" + (trial_name + "\n" if target.exists() else "")
-            elif operation == "clone":
-                self.assertEqual(args, [self.base.name, trial_name])
-                target.mkdir(mode=0o700)
-                for file in self.files:
-                    (target / file.name).write_bytes(b"synthetic unexecuted clone")
             elif operation == "exec":
                 self.assertEqual(args[:3], [trial_name, "/bin/sh", "-c"])
                 if args[3] in (_IDENTITY, _METADATA):

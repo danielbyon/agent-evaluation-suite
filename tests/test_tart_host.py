@@ -10,6 +10,23 @@ import unittest
 from aes_m1.tart_host import _FileStamp, _OwnedHostObservation, _ProvisionedFiles
 
 
+def _fixture_env(workspace):
+    return {
+        "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+        "TART_HOME": str(workspace), "DOCKER_CONFIG": str(workspace / "empty-docker"),
+        "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
+    }
+
+
+def _synthetic_clone_file(source, destination, name):
+    # Deliberately bounded fake over tiny synthetic fixture bytes.
+    fd = os.open(name, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600, dir_fd=destination)
+    try:
+        os.write(fd, os.pread(source, 4096, 0))
+    finally:
+        os.close(fd)
+
+
 class LocalObservationFixture(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -103,6 +120,117 @@ class LocalObservationTests(LocalObservationFixture):
         )
 
 
+    def test_clone_only_uses_owned_descriptors_and_never_spawns(self):
+        from unittest.mock import Mock
+        from aes_m1.tart_host import _OwnedTartOps
+
+        spawn = Mock(side_effect=AssertionError("a clone may not spawn Tart"))
+        target = self.base.with_name("aes-m1-trial-" + "d" * 32)
+        members = {item.name: item.read_bytes() for item in self.files}
+        observed = []
+
+        def clone_file(source, destination, name):
+            self.assertEqual(os.read(source, 4096), members[name])
+            self.assertEqual(os.fstat(destination).st_ino, target.stat().st_ino)
+            _synthetic_clone_file(source, destination, name)
+            observed.append(name)
+
+        with _OwnedTartOps(self.preboot, self.receipt, spawn=spawn, clone_file=clone_file) as ops:
+            result, allocation = ops.allocate_exact(
+                (str(self.binary), "clone", self.base.name, target.name),
+                _fixture_env(self.workspace),
+                target=target, timeout=10, limit=32,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(allocation, (target.stat().st_dev, target.stat().st_ino))
+            self.assertEqual(set(observed), set(members))
+            self.assertEqual(members, {item.name: item.read_bytes() for item in target.iterdir()})
+        spawn.assert_not_called()
+
+    def test_partial_clone_refuses_to_grant_a_lease_or_fall_back(self):
+        import errno
+        from unittest.mock import Mock
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        spawn = Mock(side_effect=AssertionError("a clone failure may not spawn Tart"))
+        target = self.base.with_name("aes-m1-trial-" + "c" * 32)
+        members = {item.name: item.read_bytes() for item in self.files}
+        attempted = []
+
+        def clone_file(source, destination, name):
+            attempted.append(name)
+            if name == "disk.img":
+                raise OSError(errno.ENOTSUP, "not a clone-capable volume")
+            _synthetic_clone_file(source, destination, name)
+
+        with _OwnedTartOps(self.preboot, self.receipt, spawn=spawn, clone_file=clone_file) as ops:
+            with self.assertRaises(StageError) as stopped:
+                ops.allocate_exact((str(self.binary), "clone", self.base.name, target.name),
+                                   _fixture_env(self.workspace), target=target, timeout=10, limit=32)
+            self.assertEqual(stopped.exception.cleanup, "unverified")
+            self.assertIsNone(ops._allocated)
+        self.assertEqual(members, {item.name: item.read_bytes() for item in self.files})
+        self.assertEqual(attempted, ["config.json", "disk.img"])
+        self.assertEqual({member.name for member in target.iterdir()}, {"config.json"})
+        with self.assertRaises(StageError) as blocked:
+            with _OwnedTartOps(self.preboot, self.receipt, spawn=spawn, clone_file=clone_file):
+                pass
+        self.assertEqual(blocked.exception.cleanup, "unverified")
+        spawn.assert_not_called()
+
+    def test_final_allocation_refuses_inconsistent_owned_member_evidence(self):
+        from unittest.mock import Mock, patch
+        from aes_m1 import tart_host
+        from aes_m1.native_swift import StageError
+
+        target = self.base.with_name("aes-m1-trial-" + "e" * 32)
+        actual_stable = tart_host._stable
+        observations = []
+
+        def synthetic_observation(parent, name, fd, stamp):
+            if name == "disk.img" and target.exists() and os.fstat(parent).st_ino == target.stat().st_ino:
+                observations.append(stamp)
+                # Unit-level inconsistent final observation; no file replacement.
+                if len(observations) == 2:
+                    return False
+            return actual_stable(parent, name, fd, stamp)
+
+        spawn = Mock(side_effect=AssertionError("allocation may not spawn Tart"))
+        with tart_host._OwnedTartOps(
+            self.preboot, self.receipt, spawn=spawn, clone_file=_synthetic_clone_file,
+        ) as ops, patch.object(tart_host, "_stable", side_effect=synthetic_observation):
+            with self.assertRaises(StageError) as stopped:
+                ops.allocate_exact((str(self.binary), "clone", self.base.name, target.name),
+                                   _fixture_env(self.workspace), target=target, timeout=10, limit=32)
+            self.assertEqual(stopped.exception.cleanup, "unverified")
+            self.assertIsNone(ops._allocated)
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(observations[0], observations[1])
+        self.assertEqual((self.workspace / ".aes-m1-operation.lock").read_bytes(), b"1")
+        spawn.assert_not_called()
+
+    def test_final_allocation_refuses_extra_member_in_synthetic_inventory(self):
+        from unittest.mock import Mock
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        target = self.base.with_name("aes-m1-trial-" + "2" * 32)
+        spawn = Mock(side_effect=AssertionError("allocation may not spawn Tart"))
+
+        def clone_file(source, destination, name):
+            _synthetic_clone_file(source, destination, name)
+            if name == "nvram.bin":
+                _synthetic_clone_file(source, destination, "unrecognized.fixture")
+
+        with _OwnedTartOps(self.preboot, self.receipt, spawn=spawn, clone_file=clone_file) as ops:
+            with self.assertRaises(StageError) as stopped:
+                ops.allocate_exact((str(self.binary), "clone", self.base.name, target.name),
+                                   _fixture_env(self.workspace), target=target, timeout=10, limit=32)
+            self.assertEqual(stopped.exception.cleanup, "unverified")
+            self.assertIsNone(ops._allocated)
+        spawn.assert_not_called()
+
     def test_operation_lock_and_allowlist_reject_unowned_execution(self):
         from unittest.mock import Mock
         from aes_m1.native_swift import StageError
@@ -121,7 +249,6 @@ class LocalObservationTests(LocalObservationFixture):
 
     def test_exact_local_clone_and_launch_do_not_grant_replacement_cleanup(self):
         import socket
-        import subprocess
         from unittest.mock import Mock, patch
 
         from aes_m1.native_swift import StageError
@@ -132,21 +259,14 @@ class LocalObservationTests(LocalObservationFixture):
         child.poll.return_value = 0
         spawn = Mock(return_value=child)
         target = self.base.with_name("aes-m1-trial-" + "f" * 32)
-        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=spawn)
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=spawn, clone_file=_synthetic_clone_file)
         env = {
             "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
             "TART_HOME": str(self.workspace), "DOCKER_CONFIG": str(self.workspace / "empty-docker"),
             "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
         }
 
-        def clone(argv, *unused):
-            self.assertEqual(argv, (str(self.binary), "clone", self.base.name, target.name))
-            target.mkdir(mode=0o700)
-            for source in self.files:
-                (target / source.name).write_bytes(b"simulated clone")
-            return subprocess.CompletedProcess(argv, 0, "", "")
-
-        with ops, patch.object(ops, "_capture", side_effect=clone) as capture:
+        with ops, patch.object(ops, "_capture") as capture:
             with self.assertRaises(StageError):
                 ops.allocate_exact(
                     (str(self.binary), "clone", "ghcr.io/synthetic/base:tag", target.name),
@@ -177,7 +297,7 @@ class LocalObservationTests(LocalObservationFixture):
             target.mkdir()
             with self.assertRaises(StageError):
                 ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
-            self.assertEqual(capture.call_count, 1)
+            capture.assert_not_called()
 
 
     def test_approved_existing_workspace_is_not_derived_from_trial_name(self):
@@ -211,20 +331,21 @@ class LocalObservationTests(LocalObservationFixture):
 
         child = Mock()
         child.poll.return_value = None
-        child.wait.side_effect = subprocess.TimeoutExpired(("clone",), 1)
-        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child))
+        child.wait.side_effect = subprocess.TimeoutExpired(("delete",), 1)
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child),
+                             clone_file=_synthetic_clone_file)
         target = self.base.with_name("aes-m1-trial-" + "a" * 32)
         env = {
             "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
             "TART_HOME": str(self.workspace), "DOCKER_CONFIG": str(self.workspace / "empty-docker"),
             "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
         }
-        with ops, patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=OSError):
-            with self.assertRaises((StageError, subprocess.TimeoutExpired)):
-                ops.allocate_exact(
-                    (str(self.binary), "clone", self.base.name, target.name),
-                    env, target=target, timeout=10, limit=32,
-                )
+        with ops:
+            ops.allocate_exact((str(self.binary), "clone", self.base.name, target.name),
+                               env, target=target, timeout=10, limit=32)
+            with patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=OSError):
+                with self.assertRaises((StageError, subprocess.TimeoutExpired)):
+                    ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
         self.assertEqual(child.kill.call_count, 1)
         with self.assertRaises(StageError):
             with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
@@ -246,17 +367,13 @@ class LocalObservationTests(LocalObservationFixture):
 
         def mutate(argv, *unused):
             self.assertEqual(marker.read_bytes(), b"1")
-            if argv[1] == "clone":
-                target.mkdir(mode=0o700)
-                for source in self.files:
-                    (target / source.name).write_bytes(b"simulated clone")
-            else:
-                for member in target.iterdir():
-                    member.unlink()
-                target.rmdir()
+            self.assertEqual(argv[1], "delete")
+            for member in target.iterdir():
+                member.unlink()
+            target.rmdir()
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock())
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(), clone_file=_synthetic_clone_file)
         with ops, patch.object(ops, "_capture", side_effect=mutate):
             ops.allocate_exact(
                 (str(self.binary), "clone", self.base.name, target.name),
@@ -265,10 +382,10 @@ class LocalObservationTests(LocalObservationFixture):
             self.assertEqual(marker.read_bytes(), b"1")
             ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
             self.assertEqual(marker.read_bytes(), b"")
-        with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
+        with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(), clone_file=_synthetic_clone_file):
             pass
 
-        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock())
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(), clone_file=_synthetic_clone_file)
         with ops, patch.object(ops, "_capture", side_effect=mutate):
             ops.allocate_exact(
                 (str(self.binary), "clone", self.base.name, target.name),
@@ -282,7 +399,7 @@ class LocalObservationTests(LocalObservationFixture):
             self.assertEqual(failed.exception.cleanup, "unverified")
             self.assertEqual(marker.read_bytes(), b"1")
         with self.assertRaises(StageError) as cm:
-            with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
+            with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(), clone_file=_synthetic_clone_file):
                 pass
         self.assertEqual(cm.exception.cleanup, "unverified")
 
