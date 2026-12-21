@@ -30,6 +30,7 @@ class VerifiedNativeInputs:
     private_parent: Path
     owner_uid: int
     base_name: str
+    workspace: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -74,11 +75,14 @@ def _reserved_workspace(state: FixtureState, expected: VerifiedNativeInputs) -> 
         state.require(expected.lease)
     except StageError as exc:
         raise _refused() from exc
+    workspace = expected.workspace or expected.private_parent / expected.lease.name
     if (
         not all(
             path.anchor == "/" and len(path.parts) > 1 and ".." not in path.parts
-            for path in (expected.tart_path, expected.private_parent)
+            for path in (expected.tart_path, expected.private_parent, workspace)
         )
+        or workspace.parent != expected.private_parent
+        or ".tart" in workspace.parts
         or ".tart" in expected.private_parent.parts
         or expected.owner_uid <= 0
         or not _BASE_NAME.fullmatch(expected.base_name)
@@ -86,7 +90,7 @@ def _reserved_workspace(state: FixtureState, expected: VerifiedNativeInputs) -> 
         or not _DIGEST.fullmatch(expected.upstream_digest)
     ):
         raise _refused()
-    return expected.private_parent / expected.lease.name
+    return workspace
 
 
 def _validate_local_base(

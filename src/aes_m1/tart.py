@@ -220,30 +220,33 @@ class _LocalTart:
             or self._host.present(path)
         ):
             raise StageError("provisioning")
+        # Reserve the *name* first. The in-memory reservation is not a
+        # filesystem ownership claim and is never returned on uncertainty.
+        reserved = self._state.allocate(name)
         try:
             self._check_workspace()
             result, allocated = self._host.allocate_exact(
                 (str(self._preboot.tart_path), *args), self._environment(),
                 target=path, timeout=120, limit=4096,
             )
-        except (OSError, subprocess.SubprocessError, StageError) as exc:
-            raise StageError("provisioning", cleanup="unverified") from exc
-        identity = self._identity(path, "directory")
-        if (
-            result.returncode or len(result.stdout) > 4096
-            or not isinstance(allocated, tuple) or len(allocated) != 2
-            or any(type(value) is not int or value <= 0 for value in allocated)
-            or identity != allocated or allocated == self._preboot.base_directory_identity
-            or not self._base_matches()
-            or self._host.present(path / "state.vzvmsave")
-        ):
-            raise StageError("provisioning", cleanup="unverified")
-        try:
-            self._lease = self._state.allocate(name)
-        except StageError as exc:
-            raise StageError("provisioning", cleanup="unverified") from exc
+            identity = self._identity(path, "directory")
+            if (
+                result.returncode or len(result.stdout) > 4096
+                or not isinstance(allocated, tuple) or len(allocated) != 2
+                or any(type(value) is not int or value <= 0 for value in allocated)
+                or identity != allocated or allocated == self._preboot.base_directory_identity
+                or not self._base_matches()
+                or self._host.present(path / "state.vzvmsave")
+            ):
+                raise StageError("provisioning", cleanup="unverified")
+        except BaseException as exc:
+            self._state.release(reserved)
+            if isinstance(exc, (OSError, subprocess.SubprocessError, StageError)):
+                raise StageError("provisioning", cleanup="unverified") from exc
+            raise
+        self._lease = reserved
         self._owned_identity = allocated
-        return self._lease
+        return reserved
 
     def start(self, lease: FixtureLease) -> None:
         path = self._require_clone(lease)

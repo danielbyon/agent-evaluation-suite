@@ -45,6 +45,7 @@ class LocalObservationTests(unittest.TestCase):
             manifest=self.manifest,
             base_files=tuple(_FileStamp.from_stat(file.stat()) for file in self.files),
         )
+        self.receipt = receipt
         self.observer = _OwnedHostObservation(self.preboot, receipt)
 
     def test_observes_only_the_verified_exact_launcher_and_base(self):
@@ -98,3 +99,187 @@ class LocalObservationTests(unittest.TestCase):
             self.observer.staged_base_identity(self.base, self.uid),
             (self.preboot.base_directory_identity, self.digest),
         )
+
+
+    def test_operation_lock_and_allowlist_reject_unowned_execution(self):
+        from unittest.mock import Mock
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        spawn = Mock()
+        a = _OwnedTartOps(self.preboot, self.receipt, spawn=spawn)
+        b = _OwnedTartOps(self.preboot, self.receipt, spawn=spawn)
+        with a:
+            with self.assertRaises(StageError):
+                with b:
+                    pass
+            with self.assertRaises(StageError):
+                a.run((str(self.binary), "exec", "someone-else", "/bin/sh"), {}, timeout=1, limit=10)
+        spawn.assert_not_called()
+
+    def test_exact_local_clone_and_launch_do_not_grant_replacement_cleanup(self):
+        import socket
+        import subprocess
+        from unittest.mock import Mock, patch
+
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart import launch_arguments
+        from aes_m1.tart_host import _OwnedTartOps
+
+        child = Mock()
+        child.poll.return_value = 0
+        spawn = Mock(return_value=child)
+        target = self.base.with_name("aes-m1-trial-" + "f" * 32)
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=spawn)
+        env = {
+            "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+            "TART_HOME": str(self.workspace), "DOCKER_CONFIG": str(self.workspace / "empty-docker"),
+            "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
+        }
+
+        def clone(argv, *unused):
+            self.assertEqual(argv, (str(self.binary), "clone", self.base.name, target.name))
+            target.mkdir(mode=0o700)
+            for source in self.files:
+                (target / source.name).write_bytes(b"simulated clone")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with ops, patch.object(ops, "_capture", side_effect=clone) as capture:
+            with self.assertRaises(StageError):
+                ops.allocate_exact(
+                    (str(self.binary), "clone", "ghcr.io/synthetic/base:tag", target.name),
+                    env, target=target, timeout=10, limit=32,
+                )
+            capture.assert_not_called()
+            result, allocation = ops.allocate_exact(
+                (str(self.binary), "clone", self.base.name, target.name),
+                env, target=target, timeout=10, limit=32,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(allocation, (target.stat().st_dev, target.stat().st_ino))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as disconnected:
+                with self.assertRaises(StageError):
+                    ops.launch(
+                        (str(self.binary), *launch_arguments(target.name, disconnected.fileno())),
+                        env, pass_fds=(disconnected.fileno(),),
+                    )
+            spawn.assert_not_called()
+            first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with first, second:
+                safe_args = (str(self.binary), *launch_arguments(target.name, first.fileno()))
+                ops.launch(safe_args, env, pass_fds=(first.fileno(),))
+                self.assertEqual(spawn.call_args.args[0], safe_args)
+                self.assertEqual(spawn.call_args.kwargs["pass_fds"], (first.fileno(),))
+                self.assertFalse(spawn.call_args.kwargs["shell"])
+            target.rename(target.with_name("previous"))
+            target.mkdir()
+            with self.assertRaises(StageError):
+                ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
+            self.assertEqual(capture.call_count, 1)
+
+
+    def test_approved_existing_workspace_is_not_derived_from_trial_name(self):
+        from dataclasses import replace
+        from test_tart_admission import PreStagedEvidenceTests
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_admission import inspect_preboot
+
+        source = PreStagedEvidenceTests()
+        source.setUp()
+        expected = replace(
+            source.expected, workspace=source.expected.private_parent / "state",
+        )
+        source.observation = replace(
+            source.observation,
+            staged=replace(source.receipt, workspace=expected.workspace),
+            base_directory_identity=(10, 42),
+            observed_manifest_digest=expected.upstream_digest,
+        )
+        match = inspect_preboot(source.state, expected, source.archive, source)
+        self.assertEqual(match.workspace, expected.workspace)
+        denied = replace(expected, workspace=expected.private_parent / ".tart")
+        with self.assertRaises(StageError):
+            inspect_preboot(source.state, denied, source.archive, source)
+
+    def test_unreaped_mutating_child_blocks_next_workspace_lease(self):
+        import subprocess
+        from unittest.mock import Mock, patch
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        child = Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = subprocess.TimeoutExpired(("clone",), 1)
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child))
+        target = self.base.with_name("aes-m1-trial-" + "a" * 32)
+        env = {
+            "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+            "TART_HOME": str(self.workspace), "DOCKER_CONFIG": str(self.workspace / "empty-docker"),
+            "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
+        }
+        with ops, patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=OSError):
+            with self.assertRaises((StageError, subprocess.TimeoutExpired)):
+                ops.allocate_exact(
+                    (str(self.binary), "clone", self.base.name, target.name),
+                    env, target=target, timeout=10, limit=32,
+                )
+        self.assertEqual(child.kill.call_count, 1)
+        with self.assertRaises(StageError):
+            with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
+                pass
+
+    def test_workspace_stays_marked_until_exact_clone_deletion_and_absence(self):
+        import subprocess
+        from unittest.mock import Mock, patch
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        target = self.base.with_name("aes-m1-trial-" + "b" * 32)
+        marker = self.workspace / ".aes-m1-operation.lock"
+        env = {
+            "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+            "TART_HOME": str(self.workspace), "DOCKER_CONFIG": str(self.workspace / "empty-docker"),
+            "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
+        }
+
+        def mutate(argv, *unused):
+            self.assertEqual(marker.read_bytes(), b"1")
+            if argv[1] == "clone":
+                target.mkdir(mode=0o700)
+                for source in self.files:
+                    (target / source.name).write_bytes(b"simulated clone")
+            else:
+                for member in target.iterdir():
+                    member.unlink()
+                target.rmdir()
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock())
+        with ops, patch.object(ops, "_capture", side_effect=mutate):
+            ops.allocate_exact(
+                (str(self.binary), "clone", self.base.name, target.name),
+                env, target=target, timeout=10, limit=32,
+            )
+            self.assertEqual(marker.read_bytes(), b"1")
+            ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
+            self.assertEqual(marker.read_bytes(), b"")
+        with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
+            pass
+
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock())
+        with ops, patch.object(ops, "_capture", side_effect=mutate):
+            ops.allocate_exact(
+                (str(self.binary), "clone", self.base.name, target.name),
+                env, target=target, timeout=10, limit=32,
+            )
+            # Even a nominal success cannot clear the marker if the exact
+            # checked target remains after the delete process has exited.
+            with patch.object(ops, "_capture", return_value=subprocess.CompletedProcess((), 0, "", "")):
+                with self.assertRaises(StageError) as failed:
+                    ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
+            self.assertEqual(failed.exception.cleanup, "unverified")
+            self.assertEqual(marker.read_bytes(), b"1")
+        with self.assertRaises(StageError) as cm:
+            with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
+                pass
+        self.assertEqual(cm.exception.cleanup, "unverified")

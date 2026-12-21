@@ -1,18 +1,25 @@
-"""Local-only corroboration of a trusted standalone Tart provision receipt.
+"""Local-only proof and scoped host adapter for a trusted Tart provision receipt.
 
-This component neither creates receipts from unknown files nor executes Tart.
-The native admission path remains disabled.
+This module never discovers or admits a native runtime. The separately bound
+process adapter remains unwired; the public native admission path is disabled.
 """
 
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import os
 from pathlib import Path
+import selectors
+import socket
 import stat
+import subprocess
+import time
 
+from .native_swift import _TRIAL_NAME, FixtureState, StageError
+from .tart import _ChannelWitness, clone_arguments, launch_arguments, owned_arguments
 from .tart_admission import PrebootMatch
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -215,3 +222,326 @@ class _OwnedHostObservation:
                 return identity, digest
         except (OSError, ValueError):
             return None
+
+
+class _OwnedTartOps(_OwnedHostObservation):
+    """An opt-in owned host adapter. No shipped entry point constructs it."""
+
+    def __init__(self, preboot, receipt, *, state=None, spawn=subprocess.Popen):
+        super().__init__(preboot, receipt)
+        self._spawn, self._state = spawn, state
+        self._lock = None
+        self._attempted = False
+        self._target = None
+        self._allocated = None
+        self._child = None
+        self._inflight = None
+        self._tainted = False
+        self._witness = None
+
+    def __enter__(self):
+        if self._lock is not None:
+            raise StageError("native_preflight")
+        fd = None
+        try:
+            self._scope(self._p.owner_uid)
+            with _directory(self._p.workspace) as workspace:
+                if _id(os.fstat(workspace)) != self._p.directory_identity:
+                    raise StageError("native_preflight")
+                fd = os.open(
+                    ".aes-m1-operation.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CREAT,
+                    0o600, dir_fd=workspace,
+                )
+                info = os.fstat(fd)
+                listed = os.stat(".aes-m1-operation.lock", dir_fd=workspace, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != self._p.owner_uid or stat.S_IMODE(info.st_mode) != 0o600
+                    or _id(info) != _id(listed)
+                ):
+                    raise StageError("native_preflight")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A previous partial operation must be reconciled by the owner,
+                # not adopted or blindly reaped by another lease.
+                if os.fstat(fd).st_size:
+                    raise StageError("native_preflight", cleanup="unverified")
+        except StageError:
+            if fd is not None:
+                os.close(fd)
+            raise
+        except (OSError, ValueError) as exc:
+            if fd is not None:
+                os.close(fd)
+            raise StageError("native_preflight") from exc
+        self._lock = fd
+        return self
+
+    def __exit__(self, _kind, _error, _trace):
+        if self._lock is not None:
+            try:
+                if self._child is not None:
+                    try:
+                        self._reap(self._child)
+                    except (OSError, subprocess.SubprocessError):
+                        self._tainted = True
+                        raise StageError("cleanup", cleanup="unverified") from None
+                # Reaping and context exit do not prove filesystem cleanup.
+            finally:
+                os.close(self._lock)
+                self._lock = None
+
+    def _guard(self, active):
+        # Keep the marker in the same anchored lock inode; it survives the
+        # owner process disappearing along with its advisory lock.
+        if active:
+            if os.pwrite(self._lock, b"1", 0) != 1:
+                raise StageError("native_preflight")
+        else:
+            os.ftruncate(self._lock, 0)
+        os.fsync(self._lock)
+
+    def _active(self):
+        if (
+            self._lock is None or self._tainted or self._inflight is not None
+            or not self.launcher_matches(
+                self._p.tart_path, self._p.tart_digest, self._p.owner_uid,
+            )
+        ):
+            raise StageError("native_preflight")
+        with _directory(self._p.workspace) as workspace:
+            current = os.stat(".aes-m1-operation.lock", dir_fd=workspace, follow_symlinks=False)
+            if _id(current) != _id(os.fstat(self._lock)):
+                raise StageError("native_preflight")
+
+    def _trial(self, path):
+        return path.parent == self._base.parent and bool(_TRIAL_NAME.fullmatch(path.name))
+
+    def _allowed_path(self, path):
+        return (
+            path in (self._p.workspace, self._base) or self._trial(path)
+            or (self._trial(path.parent)
+                and path.name in ("control.sock", *_INCOMPATIBLE_BASE_MARKERS))
+        )
+
+    def identity(self, path, kind, uid):
+        if uid != self._p.owner_uid or not self._allowed_path(path) or self._lock is None:
+            return None
+        try:
+            if kind == "directory":
+                with _directory(path) as fd:
+                    info = os.fstat(fd)
+                    return _id(info) if _owned(info, uid) else None
+            if kind == "socket" and path.name == "control.sock":
+                with _directory(path.parent) as fd:
+                    info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISSOCK(info.st_mode) and _owned(info, uid) and not info.st_mode & 0o077:
+                        return _id(info)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def present(self, path):
+        if not self._allowed_path(path) or self._lock is None:
+            return True
+        try:
+            with _directory(path.parent) as parent:
+                os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                return True
+        except FileNotFoundError:
+            return False
+        except (ValueError, OSError):
+            return True
+
+    def _env(self, claimed):
+        env = {
+            "HOME": "/var/empty", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+            "TART_HOME": str(self._p.workspace),
+            "DOCKER_CONFIG": str(self._p.workspace / "empty-docker"),
+            "TART_NO_AUTO_PRUNE": "1", "TART_CLONE_PRUNE_LIMIT": "0",
+        }
+        if claimed != env:
+            raise StageError("native_preflight")
+        return env
+
+    @staticmethod
+    def _reap(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+    def _capture(self, argv, env, timeout, limit):
+        if not 0 < timeout <= 120 or not 0 < limit <= 4096:
+            raise StageError("transport")
+        deadline = time.monotonic() + timeout
+        try:
+            child = self._spawn(
+                argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, shell=False, close_fds=True, umask=0o077,
+            )
+        except BaseException:
+            self._tainted = True
+            raise
+        self._inflight = child
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                output = bytearray()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    data = os.read(child.stdout.fileno(), min(limit + 1 - len(output), 4096))
+                    if not data:
+                        break
+                    output.extend(data)
+                    if len(output) > limit:
+                        raise StageError("transport")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return subprocess.CompletedProcess(argv, child.wait(timeout=remaining), output.decode("ascii"), "")
+        except UnicodeError as exc:
+            raise StageError("transport") from exc
+        finally:
+            try:
+                self._reap(child)
+            except (OSError, subprocess.SubprocessError) as exc:
+                # Retain the exact unresolved handle, do not loop or retry by
+                # name, and do not clear the marker when context management ends.
+                self._tainted = True
+                raise StageError("transport", cleanup="unverified") from exc
+            else:
+                self._inflight = None
+            finally:
+                child.stdout.close()
+
+    def _check_command(self, argv):
+        self._active()
+        if not argv or argv[0] != str(self._p.tart_path):
+            raise StageError("transport")
+        return argv[1:]
+
+    def _target_matches(self):
+        return self._target is not None and self._allocated is not None and (
+            self.identity(self._target, "directory", self._p.owner_uid) == self._allocated
+        )
+
+    def allocate_exact(self, argv, env, *, target, timeout, limit):
+        args = self._check_command(argv)
+        if (
+            self._attempted or not self._trial(target)
+            or args != clone_arguments(self._base.name, target.name) or self.present(target)
+            or self.staged_base_identity(self._base, self._p.owner_uid) is None
+        ):
+            raise StageError("provisioning")
+        environment = self._env(env)
+        self._attempted = True
+        # Persist before the first possible mutation. Only positive cleanup
+        # of this allocation can clear it; a reaped child alone cannot.
+        self._guard(True)
+        result = self._capture(argv, environment, timeout, limit)
+        if result.returncode:
+            return result, None
+        self._active()
+        try:
+            with ExitStack() as stack:
+                base = stack.enter_context(_directory(target))
+                stat_result = os.fstat(base)
+                if not _owned(stat_result, self._p.owner_uid) or not _standalone_fresh(base):
+                    return result, None
+                for member in _BASE_FILES:
+                    asset_fd, stamp = stack.enter_context(_file(base, member, self._p.owner_uid))
+                    if not _stable(base, member, asset_fd, stamp):
+                        return result, None
+                observed = _id(stat_result)
+                if self.identity(target, "directory", self._p.owner_uid) != observed:
+                    return result, None
+        except (OSError, ValueError):
+            return result, None
+        self._target, self._allocated = target, observed
+        return result, observed
+
+    @staticmethod
+    def _anonymous_datagram(fd):
+        try:
+            with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+                return (
+                    probe.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_DGRAM
+                    and probe.getsockname() in ("", None, b"")
+                    and probe.getpeername() in ("", None, b"")
+                )
+        except OSError:
+            return False
+
+    def launch(self, argv, env, *, pass_fds):
+        args = self._check_command(argv)
+        if (
+            not self._target_matches() or self._child is not None or len(pass_fds) != 1
+            or args != launch_arguments(self._target.name, pass_fds[0])
+            or not self._anonymous_datagram(pass_fds[0])
+            or any(self.present(self._target / name) for name in ("control.sock", *_INCOMPATIBLE_BASE_MARKERS))
+        ):
+            raise StageError("transport")
+        environment = self._env(env)
+        try:
+            self._child = self._spawn(
+                argv, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, shell=False, close_fds=True, pass_fds=pass_fds,
+                start_new_session=True, umask=0o077,
+            )
+        except BaseException:
+            self._tainted = True
+            raise
+        return self._child
+
+    def witness_channel(self, control, process, lease, *, timeout):
+        """Observe the owned socket's readiness, not the guest agent or guest network."""
+        self._active()
+        if (
+            not self._target_matches() or process is not self._child or not 0 < timeout <= 30
+            or control != self._target / "control.sock" or lease.name != self._target.name
+            or self._state is None
+        ):
+            return None
+        self._state.require(lease)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and process.poll() is None and self._target_matches():
+            identity = self.identity(control, "socket", self._p.owner_uid)
+            if identity is not None:
+                self._witness = _ChannelWitness(lease, process, identity)
+                return self._witness
+            time.sleep(0.05)
+        return None
+
+    def run(self, argv, env, *, timeout, limit):
+        args = self._check_command(argv)
+        env = self._env(env)
+        if args == ("list", "--source", "local", "--quiet"):
+            return self._capture(argv, env, timeout, limit)
+        if not self._target_matches():
+            raise StageError("transport")
+        if args == ("delete", self._target.name):
+            if self._child is not None and self._child.poll() is None:
+                raise StageError("cleanup", cleanup="unverified")
+            self._allocated = None  # No retry by name after uncertain deletion.
+            result = self._capture(argv, env, timeout, limit)
+            if result.returncode:
+                return result
+            self._active()
+            if self.present(self._target):
+                raise StageError("cleanup", cleanup="unverified")
+            self._guard(False)
+            return result
+        witness = self._witness
+        if (
+            not args or args[0] != "exec" or witness is None or self._state is None
+            or witness.process.poll() is not None
+            or self.identity(self._target / "control.sock", "socket", self._p.owner_uid) != witness.socket_identity
+        ):
+            raise StageError("transport")
+        owned_arguments(self._state, witness.lease, args)
+        return self._capture(argv, env, timeout, limit)

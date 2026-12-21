@@ -135,6 +135,8 @@ class LocalTransportTests(unittest.TestCase):
 
         def allocate(argv, environment, *, target, timeout, limit):
             self.assertEqual(target, clone)
+            with self.assertRaises(StageError):
+                state.allocate(target.name)
             return run(argv, environment, timeout=timeout, limit=limit), allocation
 
         host.allocate_exact.side_effect = allocate
@@ -155,6 +157,16 @@ class LocalTransportTests(unittest.TestCase):
         host.staged_base_identity.side_effect = lambda path, uid: (entries.get(path), digest)
         tart = _LocalTart(preboot, state, host)
         self.assertEqual(tart.invoke(("list", "--source", "local", "--quiet")).returncode, 0)
+        # An existing reservation may be absent from disk. It must still
+        # block the clone before the first filesystem operation.
+        existing = state.allocate(TRIAL)
+        with self.assertRaisesRegex(StageError, "provisioning"):
+            tart.allocate(BASE, TRIAL)
+        host.allocate_exact.assert_not_called()
+        self.assertNotIn(clone, entries)
+        state.require(existing)
+        state.release(existing)
+
         allocation = None
         with self.assertRaisesRegex(StageError, "provisioning") as cm:
             tart.allocate(BASE, TRIAL)
