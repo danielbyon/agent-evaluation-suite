@@ -91,6 +91,95 @@ class HarborWorkerCancellationTests(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(find_spec("harbor"), "pinned Harbor runtime is not installed locally")
+class HarborStopLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def _interrupted_stop(self, *, cleanup_error=None):
+        from aes_m1.harbor import Trial, _binding, run_harbor_control
+        from aes_m1.native_swift import Receipt
+
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        guest = Mock()
+        guest.run.return_value = Receipt(outcome="compiled", identity={})
+        guest.close.side_effect = cleanup_error
+        original_stop = Trial._stop_agent_environment
+        interrupted = False
+
+        async def interrupt_harbor_stop(trial):
+            nonlocal interrupted
+            # Queue cancellation before Harbor constructs/schedules its stop
+            # awaitable. The pinned Harbor stop/finalize implementation is real.
+            if not interrupted:
+                interrupted = True
+                self.assertFalse(waiting.is_set())
+                asyncio.current_task().cancel("Harbor stop waiter")
+            await original_stop(trial)
+
+        async def inert_thread(operation):
+            if operation is not guest.close:
+                return operation()
+            waiting.set()
+            await release.wait()
+            try:
+                return operation()
+            finally:
+                finished.set()
+
+        with TemporaryDirectory() as scratch, patch.object(
+            Trial, "_stop_agent_environment", interrupt_harbor_stop,
+        ), patch("aes_m1.harbor.asyncio.to_thread", side_effect=inert_thread):
+            parent = Path(scratch)
+            outer = asyncio.create_task(run_harbor_control(guest, parent, Control.SUCCESS))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+                self.assertFalse(outer.done(), "Harbor returned before owned stop finished")
+                self.assertTrue(list(parent.iterdir()), "scratch released while stop was pending")
+                outer.cancel("first outer drain cancellation")
+                await asyncio.sleep(0)
+                outer.cancel("second outer drain cancellation")
+                await asyncio.sleep(0)
+                self.assertFalse(outer.done())
+                self.assertFalse(finished.is_set())
+                release.set()
+                if cleanup_error is None:
+                    with self.assertRaisesRegex(asyncio.CancelledError, "first outer drain"):
+                        await outer
+                else:
+                    with self.assertRaises(StageError) as refused:
+                        await outer
+                    self.assertIs(refused.exception, cleanup_error)
+                    self.assertEqual(refused.exception.cleanup, "unverified")
+                self.assertTrue(finished.is_set())
+                guest.close.assert_called_once_with()
+                self.assertFalse(list(parent.iterdir()))
+                self.assertIsNone(_binding.get())
+            finally:
+                release.set()
+                await asyncio.gather(outer, return_exceptions=True)
+
+    async def test_harbor_early_stop_cancellation_keeps_owned_stop_in_scope(self):
+        await self._interrupted_stop()
+
+    async def test_harbor_early_stop_cancellation_preserves_cleanup_uncertainty(self):
+        await self._interrupted_stop(cleanup_error=StageError("cleanup", cleanup="unverified"))
+
+    async def test_started_lifecycle_without_stop_witness_refuses_result_without_retry(self):
+        from aes_m1.harbor import Trial, run_harbor_control
+        from aes_m1.native_swift import Receipt
+
+        guest = Mock()
+        guest.run.return_value = Receipt(outcome="compiled", identity={})
+        with TemporaryDirectory() as scratch, patch.object(Trial, "_stop_agent_environment"):
+            with self.assertRaises(StageError) as refused:
+                await run_harbor_control(guest, Path(scratch), Control.SUCCESS)
+            self.assertEqual(refused.exception.stage, "cleanup")
+            self.assertEqual(refused.exception.cleanup, "unverified")
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+        guest.start.assert_called_once_with()
+        guest.close.assert_not_called()
+
+
+@unittest.skipUnless(find_spec("harbor"), "pinned Harbor runtime is not installed locally")
 class OwnedHostHarborTests(LocalObservationFixture):
     def setUp(self):
         super().setUp()

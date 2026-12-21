@@ -36,6 +36,23 @@ class _Binding:
     control: Control
     receipt: Receipt | None = None
     error: StageError | None = None
+    start_attempted: bool = False
+    stop_task: asyncio.Task[None] | None = None
+
+    def _unverified_stop(self) -> StageError:
+        return (self.error.with_unverified_cleanup() if self.error is not None
+                else StageError("cleanup", cleanup="unverified"))
+
+    async def drain_stop(self) -> None:
+        if self.stop_task is None:
+            if self.start_attempted:
+                raise self._unverified_stop()
+            return
+        try:
+            await _await_owned(self.stop_task)
+        finally:
+            if self.stop_task.cancelled():
+                raise self._unverified_stop()
 
     def forbidden(self) -> None:
         boundary = StageError("harbor_boundary")
@@ -48,9 +65,8 @@ _binding: ContextVar[_Binding | None] = ContextVar("m1_swift_binding", default=N
 T = TypeVar("T")
 
 
-async def _blocking(operation: Callable[[], T]) -> T:
-    """Reap the bounded operation before allowing the framework to start cleanup."""
-    worker = asyncio.create_task(asyncio.to_thread(operation))
+async def _await_owned(worker: asyncio.Task[T]) -> T:
+    """Reap the owned task before cancellation escapes its owner's scope."""
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
@@ -64,6 +80,10 @@ async def _blocking(operation: Callable[[], T]) -> T:
         if not worker.cancelled():
             worker.result()
         raise
+
+
+async def _blocking(operation: Callable[[], T]) -> T:
+    return await _await_owned(asyncio.create_task(asyncio.to_thread(operation)))
 
 
 class TartEnvironment(BaseEnvironment):
@@ -101,21 +121,34 @@ class TartEnvironment(BaseEnvironment):
     async def start(self, force_build: bool) -> None:
         if force_build:
             self._binding.forbidden()
+        self._binding.start_attempted = True
         try:
             await _blocking(self._binding.guest.start)
         except StageError as exc:
             self._binding.error = exc
             raise
 
-    async def stop(self, delete: bool) -> None:
+    def stop(self, delete: bool) -> asyncio.Task[None]:
         if not delete:
             self._binding.forbidden()
+        # Register before Harbor can shield or cancel its first await of stop.
+        if self._binding.stop_task is None:
+            self._binding.stop_task = asyncio.create_task(self._stop_owned())
+        # Harbor shields this same awaitable; do not create a second waiter task.
+        return self._binding.stop_task
+
+    async def _stop_owned(self) -> None:
         try:
             await _blocking(self._binding.guest.close)
         except StageError as exc:
             original = self._binding.error
             self._binding.error = original.with_unverified_cleanup() if original else exc
+            if original is not None:
+                raise self._binding.error from exc
             raise
+        except Exception as exc:
+            self._binding.error = self._binding._unverified_stop()
+            raise self._binding.error from exc
 
     async def _fixture(self, control: Control) -> Receipt:
         if control is not self._binding.control or self._binding.receipt is not None:
@@ -188,7 +221,10 @@ async def run_harbor_control(guest: Guest, scratch_parent: Path, control: Contro
         with TemporaryDirectory(prefix="aes-m1-harbor-", dir=scratch_parent) as directory:
             config = TrialConfig.model_validate(task_configuration(Path(directory), control))
             trial = await Trial.create(config)
-            native = await trial.run()
+            try:
+                native = await trial.run()
+            finally:
+                await binding.drain_stop()
             if binding.error is not None:
                 raise binding.error
             receipt = binding.receipt
