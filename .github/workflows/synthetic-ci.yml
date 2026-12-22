@@ -1,0 +1,45 @@
+name: AES Synthetic CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64-synthetic:
+    name: macOS ARM64 synthetic
+    runs-on: macos-15
+    steps:
+      - name: Require a same-repository pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo 'This check requires a branch in this repository.'
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: 9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1
+          require-checksums: true
+          enable-cache: false
+          github-token: ""
+
+      - name: Install the locked wheels
+        run: uv sync --locked --no-build --no-install-project --no-cache --managed-python --python cpython-3.12.16
+
+      - name: Run the synthetic suite
+        run: |
+          env -i HOME="$RUNNER_TEMP" PATH="/usr/bin:/bin" LC_ALL=C \
+            LITELLM_LOCAL_MODEL_COST_MAP=True PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
+            .venv/bin/python -c 'import importlib.metadata as m, platform, sys; assert platform.system() == "Darwin" and platform.machine() == "arm64"; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 12, 16); assert m.version("harbor") == "0.30.0"'
+          env -i HOME="$RUNNER_TEMP" PATH="/usr/bin:/bin" LC_ALL=C \
+            LITELLM_LOCAL_MODEL_COST_MAP=True PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
+            .venv/bin/python -m unittest discover -s tests -v
