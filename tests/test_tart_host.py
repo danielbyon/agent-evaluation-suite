@@ -67,6 +67,29 @@ class LocalObservationFixture(unittest.TestCase):
 
 
 class LocalObservationTests(LocalObservationFixture):
+    def test_missing_synthetic_launcher_is_rejected_before_spawn(self):
+        from unittest.mock import Mock
+
+        from aes_m1.native_swift import FixtureState, StageError
+        from aes_m1.tart import _LocalTart
+        from aes_m1.tart_host import _OwnedTartOps
+
+        state = FixtureState()
+        lease = state.allocate("aes-m1-trial-" + "e" * 32)
+        self.preboot.local.lease = lease
+        spawn = Mock(side_effect=AssertionError("missing launcher must not spawn Tart"))
+        host = _OwnedTartOps(self.preboot, self.receipt, state=state, spawn=spawn)
+        with host:
+            _LocalTart(self.preboot, state, host)
+            self.assertTrue(self.observer.launcher_matches(self.binary, self.launcher_digest, self.uid))
+            self.binary.unlink()
+
+            with self.assertRaises(StageError) as raised:
+                _LocalTart(self.preboot, state, host)
+
+            self.assertEqual(raised.exception.stage, "native_preflight")
+            spawn.assert_not_called()
+
     def test_observes_only_the_verified_exact_launcher_and_base(self):
         self.assertTrue(self.observer.launcher_matches(self.binary, self.launcher_digest, self.uid))
         self.assertEqual(
