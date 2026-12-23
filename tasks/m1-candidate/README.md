@@ -1,8 +1,9 @@
 # M1 candidate capture fixture
 
-This fixture checks whether a submitted change survives reconstruction. It uses
-Python values in memory. It never reads a working tree, transfers files, starts
-a guest, runs Swift, or produces a grade.
+This fixture checks whether a submitted change survives reconstruction.
+The classifier works in memory. The offline staging control copies fixed
+synthetic files between two temporary directories. Neither reads a working
+tree, starts a guest, runs Swift, or produces a grade.
 
 ## File contract
 
@@ -20,6 +21,25 @@ fixture checks that the source and destination inventories match and that
 both required additions are present. It allows the edit and deletion but
 requires neither. A later verifier decides whether the submission solves
 the task.
+
+## Offline staging
+
+`stage_fixture` takes a fixture identity with a 32-character lowercase hex
+attempt ID and either `POSITIVE` or `OMIT_EXTRA`. It accepts no paths or file
+contents. The export and import directories contain only the changed files,
+stored by basename. The typed changes retain each task path, tracking
+operation and explicit deletion. Reconstruction gets the unchanged file
+from the baseline.
+
+The source guest would see only the writable export. The destination guest
+would see only the separate import, marked read-only with Tart's `:ro`
+option. The context prepares these options and removes both directories on
+exit. It never attaches a share. The existing launcher stays closed.
+
+`StagingReceipt.classify` checks the export and import against separately
+supplied source and destination observations. A successful local copy alone
+cannot establish guest transfer. The omission control leaves out
+`Extra.swift` from the start. An I/O failure aborts staging without a receipt.
 
 ## How to read a result
 
@@ -52,5 +72,5 @@ destination receipt. They do not establish those facts for a real guest.
 From the repository root with Python 3.12 or later, run
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_candidate.py' -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_candidate*.py' -v
 ```
