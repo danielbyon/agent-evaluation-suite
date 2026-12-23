@@ -109,6 +109,29 @@ class ExactBaseDiagnosticTests(LocalObservationFixture):
         operations.assert_not_called()
         self.assertEqual(list(self.vms.iterdir()), [self.base])
 
+    def test_absence_check_reads_only_the_approved_launcher(self):
+        decoy = self.vms / "aes-m1-base-decoy"
+        decoy.write_bytes(b"synthetic decoy")
+        decoy_info = decoy.stat()
+        launcher = self.receipt.archive_launcher
+        real_read = os.read
+        identities = set()
+        bytes_read = 0
+
+        def observe_read(fd, size):
+            nonlocal bytes_read
+            info = os.fstat(fd)
+            identities.add((info.st_dev, info.st_ino))
+            data = real_read(fd, size)
+            bytes_read += len(data)
+            return data
+
+        with patch("os.read", side_effect=observe_read):
+            self.assertIs(self.diagnose(), _ExactBaseDiagnostic.ABSENT)
+        self.assertNotIn((decoy_info.st_dev, decoy_info.st_ino), identities)
+        self.assertEqual(identities, {(launcher.device, launcher.inode)})
+        self.assertEqual(bytes_read, launcher.size)
+
     def test_existing_base_file_and_dangling_link_never_prove_absence(self):
         self.assertIs(self.diagnose(base_name=self.base.name), _ExactBaseDiagnostic.UNVERIFIED)
         self.target.touch()
