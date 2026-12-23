@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from aes_m1.native_swift import FixtureState
-from aes_m1.tart_admission import VerifiedNativeInputs
+from aes_m1.native_swift import FixtureState, StageError
+from aes_m1.tart_admission import VerifiedNativeInputs, _BaseSlotCustody, inspect_preboot
 from aes_m1.tart_host import (
     _ExactBaseDiagnostic, _FileStamp, _OwnedHostObservation, _ProvisionedFiles, _diagnose_exact_base,
 )
@@ -87,6 +87,13 @@ class ExactBaseDiagnosticTests(LocalObservationFixture):
         )
         info = self.vms.stat()
         self.vms_identity = (info.st_dev, info.st_ino)
+        self.archive = "sha256:" + "4" * 64
+        self.custody = _BaseSlotCustody(
+            expected=self.expected, archive_digest=self.archive,
+            official_signature_verified=True, operator_provenance_verified=True,
+            workspace_identity=self.preboot.directory_identity, vms_identity=self.vms_identity,
+            launcher_stamp=self.receipt.archive_launcher,
+        )
 
     def diagnose(self, **changes):
         return _diagnose_exact_base(
@@ -94,6 +101,54 @@ class ExactBaseDiagnosticTests(LocalObservationFixture):
             workspace_identity=self.preboot.directory_identity,
             vms_identity=self.vms_identity, launcher_stamp=self.receipt.archive_launcher,
         )
+
+    def assert_preboot_refusal(self, source, stage="native_preflight"):
+        with self.assertRaises(StageError) as raised:
+            inspect_preboot(self.state, self.expected, self.archive, source)
+        self.assertEqual(raised.exception.stage, stage)
+        self.assertEqual(raised.exception.cleanup, "not_attempted")
+        self.assertIsNone(raised.exception.outcome)
+
+    def test_preboot_reports_only_exact_absence_without_execution_or_grade(self):
+        with (
+            patch("subprocess.Popen", side_effect=AssertionError),
+            patch("socket.socket", side_effect=AssertionError),
+            patch("aes_m1.tart_host._OwnedTartOps", side_effect=AssertionError),
+            patch("aes_m1.tart_admission.PrebootMatch", side_effect=AssertionError),
+        ):
+            self.assert_preboot_refusal(self.custody, "provisioning")
+            self.assertEqual(list(self.vms.iterdir()), [self.base])
+            self.target.mkdir(mode=0o700)
+            self.assert_preboot_refusal(self.custody)
+
+    def test_preboot_rejects_unbound_custody_before_lookup(self):
+        foreign = FixtureState().allocate(self.expected.lease.name)
+        with patch("aes_m1.tart_host._diagnose_exact_base", side_effect=AssertionError):
+            for changes in (
+                {"expected": replace(self.expected, lease=foreign)},
+                {"expected": replace(self.expected, base_name=self.base.name)},
+                {"expected": replace(self.expected, upstream_digest=self.archive)},
+                {"archive_digest": self.digest},
+                {"official_signature_verified": False},
+                {"operator_provenance_verified": False},
+            ):
+                with self.subTest(changes=changes):
+                    self.assert_preboot_refusal(replace(self.custody, **changes))
+            self.assert_preboot_refusal(None)
+
+    def test_preboot_rejects_changed_custody_and_ambiguous_entry(self):
+        for changes in (
+            {"workspace_identity": self.vms_identity},
+            {"vms_identity": self.custody.workspace_identity},
+            {"launcher_stamp": replace(self.custody.launcher_stamp, size=0)},
+        ):
+            with self.subTest(changes=changes):
+                self.assert_preboot_refusal(replace(self.custody, **changes))
+        self.target.symlink_to(self.vms / "missing")
+        self.assert_preboot_refusal(self.custody)
+        self.target.unlink()
+        self.binary.unlink()
+        self.assert_preboot_refusal(self.custody)
 
     def test_only_exact_absence_reports_provisioning_without_execution(self):
         with (

@@ -229,9 +229,8 @@ def _diagnose_exact_base(
 ) -> _ExactBaseDiagnostic:
     """Check for a missing local image using identities verified by the operator.
 
-    Only ENOENT for the reserved base name establishes absence. An existing
-    entry still needs full custody checks. Native admission does not call this
-    diagnostic or accept its result as evidence of a usable image.
+    Private preflight treats only ENOENT for the reserved base name as a
+    provisioning failure. An existing entry still needs full custody checks.
     """
     refused = _ExactBaseDiagnostic.UNVERIFIED
     uid = expected.owner_uid
