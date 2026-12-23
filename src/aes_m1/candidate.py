@@ -11,6 +11,11 @@ class File:
     tracked: bool = True
 
 
+def _valid_file(file: File) -> bool:
+    return (type(file) is File and type(file.path) is str
+            and type(file.data) is bytes and type(file.tracked) is bool)
+
+
 BASELINE = (
     File("Sources/Existing.swift", b"let value = 1\n"),
     File("Sources/Removed.swift", b"let obsolete = true\n"),
@@ -27,7 +32,18 @@ class CaptureIdentity:
     contract: str = "m1-candidate-v1"
 
     def valid_for_fixture(self) -> bool:
-        return bool(self.attempt) and self == CaptureIdentity(self.attempt)
+        # Dataclass equality alone treats True, 1 and 1.0 as the same value.
+        return (
+            type(self.attempt) is str and bool(self.attempt)
+            and type(self.baseline) is tuple
+            and all(_valid_file(file) for file in self.baseline)
+            and self == CaptureIdentity(self.attempt)
+        )
+
+
+def _matches(expected: CaptureIdentity, observed: CaptureIdentity) -> bool:
+    """Check the record's identity against the validated fixture identity."""
+    return type(observed) is CaptureIdentity and observed.valid_for_fixture() and observed == expected
 
 
 @dataclass(frozen=True)
@@ -91,13 +107,14 @@ class UnexpectedArtifact(ValueError):
 
 
 def _inventory(files: tuple[File, ...]) -> dict[str, File]:
+    if type(files) is not tuple:
+        raise UnexpectedArtifact
     inventory = {}
     for file in files:
-        if type(file.path) is not str:
+        if not _valid_file(file):
             raise UnexpectedArtifact
         tracked = _ALLOWED.get(file.path) is not Operation.UNTRACKED
-        if (file.path not in _PATHS or file.path in inventory
-                or type(file.data) is not bytes or file.tracked is not tracked):
+        if file.path not in _PATHS or file.path in inventory or file.tracked is not tracked:
             raise UnexpectedArtifact
         inventory[file.path] = file
     return inventory
@@ -105,12 +122,14 @@ def _inventory(files: tuple[File, ...]) -> dict[str, File]:
 
 def reconstruct(candidate: CapturedCandidate) -> tuple[File, ...]:
     """Apply each declared change once to a fresh copy of the fixed baseline."""
+    if type(candidate.changes) is not tuple:
+        raise UnexpectedArtifact
     files = _inventory(BASELINE)
     seen = set()
     for change in candidate.changes:
-        path = change.path
-        if type(path) is not str:
+        if type(change) is not Change or type(change.path) is not str:
             raise UnexpectedArtifact
+        path = change.path
         if path in seen or path not in _ALLOWED or _ALLOWED[path] is not change.operation:
             raise UnexpectedArtifact
         seen.add(path)
@@ -131,8 +150,8 @@ def validate_capture(
     """Check each matching record even if the other one is missing or unrelated."""
     if not expected.valid_for_fixture():
         return False
-    observed = _inventory(source.files) if source.identity == expected else None
-    if candidate is None or candidate.identity != expected:
+    observed = _inventory(source.files) if _matches(expected, source.identity) else None
+    if candidate is None or not _matches(expected, candidate.identity):
         return False
     captured = _inventory(reconstruct(candidate))
     return source.quiescent is True and observed == captured
@@ -153,7 +172,7 @@ def classify_capture(
         return Disposition.UNDETERMINED
     try:
         capture_verified = validate_capture(expected, source, candidate)
-        if receipt is None or receipt.identity != expected:
+        if receipt is None or not _matches(expected, receipt.identity):
             return Disposition.UNDETERMINED
         # A matching receipt can reveal an unexpected entry even if the
         # transfer stopped before the complete inventory could be verified.

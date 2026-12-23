@@ -125,9 +125,30 @@ class CandidateTests(unittest.TestCase):
                                        replace(candidate, identity=invalid), None),
                       Disposition.UNDETERMINED)
 
+    def test_numeric_attempts_cannot_match_each_other(self):
+        source = replace(self.source, identity=CaptureIdentity(True))
+        candidate = replace(self.candidate, identity=CaptureIdentity(1))
+        receipt = replace(self.receipt, identity=CaptureIdentity(1.0))
+        for attempt in (True, 1, 1.0):
+            with self.subTest(attempt=attempt):
+                expected = CaptureIdentity(attempt)
+                self.assertIs(classify_capture(expected, source, candidate, receipt),
+                              Disposition.UNDETERMINED)
+                self.assertFalse(validate_capture(expected, source, candidate))
+                self.assertFalse(expected.valid_for_fixture())
+
     def test_identity_mismatch_at_each_stage(self):
-        for other in (CaptureIdentity("attempt-2"), replace(self.identity, baseline=()),
-                      replace(self.identity, contract="other")):
+        first, *rest = BASELINE
+        for other in (
+            CaptureIdentity("attempt-2"),
+            replace(self.identity, baseline=()),
+            replace(self.identity, contract="other"),
+            replace(self.identity, baseline=(replace(first, tracked=1), *rest)),
+            replace(self.identity, baseline=(replace(first, data=bytearray(first.data)), *rest)),
+        ):
+            with self.subTest(identity=other, stage="expected"):
+                self.assertIs(classify_capture(other, self.source, self.candidate, self.receipt),
+                              Disposition.UNDETERMINED)
             for stage in range(3):
                 with self.subTest(identity=other, stage=stage):
                     records = [self.source, self.candidate, self.receipt]
@@ -152,6 +173,10 @@ class CandidateTests(unittest.TestCase):
     def test_unexpected_metadata_is_rejected_before_reconstruction_returns(self):
         added, edited, deleted, extra = self.candidate.changes
         for changes in (
+            None,
+            list(self.candidate.changes),
+            (None,),
+            (self.source.files[0],),
             (added, added),
             (replace(added, path=[added.path]),),
             (Change("Report.txt", Operation.ADD, b"summary"),),
@@ -164,20 +189,29 @@ class CandidateTests(unittest.TestCase):
                 candidate = replace(self.candidate, changes=changes)
                 with self.assertRaises(UnexpectedArtifact):
                     reconstruct(candidate)
+                with self.assertRaises(UnexpectedArtifact):
+                    validate_capture(self.identity, self.source, candidate)
                 self.assertIs(classify_capture(self.identity, self.source, candidate, None),
                               Disposition.REJECTED)
 
     def test_inventory_rejects_unexpected_duplicate_or_mislabeled_entries(self):
         files = self.source.files
         for inventory in (
+            None,
+            list(files),
+            (None,),
+            (self.candidate.changes[0],),
             (replace(files[0], path=[files[0].path]), *files[1:]),
             files + (File("Report.txt", b"summary"),),
             files + files[:1],
             (replace(files[0], tracked=False), *files[1:]),
         ):
             with self.subTest(files=inventory):
-                self.assertIs(classify_capture(self.identity, replace(self.source, files=inventory),
-                                               self.candidate, self.receipt), Disposition.REJECTED)
+                source = replace(self.source, files=inventory)
+                with self.assertRaises(UnexpectedArtifact):
+                    validate_capture(self.identity, source, self.candidate)
+                self.assertIs(classify_capture(self.identity, source, self.candidate, self.receipt),
+                              Disposition.REJECTED)
                 self.assertIs(classify_capture(self.identity, self.source, self.candidate,
                                                replace(self.receipt, files=inventory)),
                               Disposition.REJECTED)
