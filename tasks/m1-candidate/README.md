@@ -16,8 +16,10 @@ a guest, runs Swift, or produces a grade.
 | `Notes.txt` | Optionally include an untracked file. Even an empty file counts as present. |
 
 The positive control exercises every change except the optional note. The
-fixture checks whether the edit and deletion reached the destination. A later
-verifier decides whether the submitted changes solve the task.
+fixture checks that the source and destination inventories match and that
+both required additions are present. It allows the edit and deletion but
+requires neither. A later verifier decides whether the submission solves
+the task.
 
 ## How to read a result
 
