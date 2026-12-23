@@ -93,6 +93,8 @@ class UnexpectedArtifact(ValueError):
 def _inventory(files: tuple[File, ...]) -> dict[str, File]:
     inventory = {}
     for file in files:
+        if type(file.path) is not str:
+            raise UnexpectedArtifact
         tracked = _ALLOWED.get(file.path) is not Operation.UNTRACKED
         if (file.path not in _PATHS or file.path in inventory
                 or type(file.data) is not bytes or file.tracked is not tracked):
@@ -107,6 +109,8 @@ def reconstruct(candidate: CapturedCandidate) -> tuple[File, ...]:
     seen = set()
     for change in candidate.changes:
         path = change.path
+        if type(path) is not str:
+            raise UnexpectedArtifact
         if path in seen or path not in _ALLOWED or _ALLOWED[path] is not change.operation:
             raise UnexpectedArtifact
         seen.add(path)

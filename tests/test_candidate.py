@@ -153,6 +153,7 @@ class CandidateTests(unittest.TestCase):
         added, edited, deleted, extra = self.candidate.changes
         for changes in (
             (added, added),
+            (replace(added, path=[added.path]),),
             (Change("Report.txt", Operation.ADD, b"summary"),),
             (Change("Sources/Stable.swift", Operation.EDIT, b"changed"),),
             (replace(extra, operation=Operation.ADD),),
@@ -168,8 +169,12 @@ class CandidateTests(unittest.TestCase):
 
     def test_inventory_rejects_unexpected_duplicate_or_mislabeled_entries(self):
         files = self.source.files
-        for inventory in (files + (File("Report.txt", b"summary"),), files + files[:1],
-                          (replace(files[0], tracked=False), *files[1:])):
+        for inventory in (
+            (replace(files[0], path=[files[0].path]), *files[1:]),
+            files + (File("Report.txt", b"summary"),),
+            files + files[:1],
+            (replace(files[0], tracked=False), *files[1:]),
+        ):
             with self.subTest(files=inventory):
                 self.assertIs(classify_capture(self.identity, replace(self.source, files=inventory),
                                                self.candidate, self.receipt), Disposition.REJECTED)
