@@ -3,10 +3,13 @@ from pathlib import Path
 import unittest
 
 from aes_m1.candidate import (
-    CaptureIdentity, Change, Disposition, File, Operation, ReconstructionReceipt,
+    BASELINE, CaptureIdentity, Change, Disposition, File, Operation, ReconstructionReceipt,
     SourceObservation, reconstruct,
 )
-from aes_m1.candidate_staging import SyntheticControl, stage_fixture
+from aes_m1.candidate_staging import (
+    FinishedRole, SyntheticControl, run_positive_transfer, stage_fixture,
+)
+from aes_m1.native_swift import FixtureState, StageError
 
 
 class StagingTests(unittest.TestCase):
@@ -124,3 +127,121 @@ class StagingTests(unittest.TestCase):
             with self.subTest(identity=identity, control=control), self.assertRaises(ValueError):
                 with stage_fixture(identity, control):
                     self.fail("invalid trial reached staging")
+
+
+class FakePositiveRunner:
+    """Simulate the two roles with separate workspaces and ordinary fixture files."""
+
+    def __init__(self, state):
+        self.state = state
+        self.calls = []
+        self.source_clean = True
+        self.destination_clean = True
+        self.complete_export = True
+        self.source_settled = True
+        self.verified = True
+        self.keep_stable = True
+
+    def export_positive(self, identity, lease, source_share):
+        self.state.require(lease)
+        label, path = source_share.split(":")
+        self.calls.append((lease, label, Path(path)))
+        self.initial_export = list(Path(path).iterdir())
+        files = (
+            File("Sources/Added.swift", b"let added = true\n"),
+            File("Sources/Existing.swift", b"let value = 2\n"),
+            File("Sources/Extra.swift", b"let extra = 3\n", tracked=False),
+            File("Sources/Stable.swift", b"let stable = true\n"),
+        )
+        payloads = files[:3] if self.complete_export else files[:2]
+        for file in payloads:
+            with (Path(path) / Path(file.path).name).open("xb") as writer:
+                writer.write(file.data)
+        observation = SourceObservation(identity, files, self.source_settled, True)
+        return FinishedRole(lease, observation, self.source_clean)
+
+    def reconstruct_positive(self, identity, lease, destination_share):
+        self.state.require(lease)
+        label, path, mode = destination_share.split(":")
+        self.calls.append((lease, label, Path(path)))
+        self.import_mode = mode
+        self.imported = {p.name: p.read_bytes() for p in Path(path).iterdir()}
+        workspace = {f.path: f for f in BASELINE}
+        del workspace["Sources/Removed.swift"]
+        for name in ("Added.swift", "Existing.swift", "Extra.swift"):
+            task_path = "Sources/" + name
+            workspace[task_path] = File(task_path, self.imported[name], name != "Extra.swift")
+        if not self.keep_stable:
+            del workspace["Sources/Stable.swift"]
+        observation = ReconstructionReceipt(identity, tuple(workspace.values()), self.verified)
+        return FinishedRole(lease, observation, self.destination_clean)
+
+
+class PositiveTransferTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = CaptureIdentity("3" * 32)
+        self.state = FixtureState()
+        self.runner = FakePositiveRunner(self.state)
+
+    def tearDown(self):
+        for lease, _, directory in self.runner.calls:
+            self.assertFalse(directory.exists())
+            with self.assertRaises(StageError):
+                self.state.require(lease)
+
+    def test_sequential_roles_reconstruct_from_the_import(self):
+        result = run_positive_transfer(self.identity, self.state, self.runner)
+        source, destination = self.runner.calls
+        self.assertEqual(self.runner.initial_export, [])
+        self.assertEqual((source[1], destination[1], self.runner.import_mode),
+                         ("--dir=export", "--dir=import", "ro"))
+        self.assertNotEqual(source[0].name, destination[0].name)
+        self.assertNotEqual(source[2], destination[2])
+        self.assertIs(result.source.lease, source[0])
+        self.assertIs(result.destination.lease, destination[0])
+        self.assertEqual(result.identity, self.identity)
+        self.assertEqual(self.runner.imported, {
+            "Added.swift": b"let added = true\n",
+            "Existing.swift": b"let value = 2\n",
+            "Extra.swift": b"let extra = 3\n",
+        })
+        self.assertEqual(result.staging.exported, result.staging.imported)
+        self.assertCountEqual(result.source.observation.files, result.destination.observation.files)
+        self.assertIs(result.disposition, Disposition.ELIGIBLE)
+
+    def test_incomplete_export_stops_before_destination(self):
+        self.runner.complete_export = False
+        with self.assertRaisesRegex(ValueError, "synthetic export"):
+            run_positive_transfer(self.identity, self.state, self.runner)
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_source_must_be_quiescent_even_with_exact_export(self):
+        self.runner.source_settled = False
+        with self.assertRaises(StageError) as raised:
+            run_positive_transfer(self.identity, self.state, self.runner)
+        self.assertEqual(raised.exception.stage, "capture")
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_unverified_source_cleanup_stops_before_destination(self):
+        self.runner.source_clean = False
+        with self.assertRaises(StageError) as raised:
+            run_positive_transfer(self.identity, self.state, self.runner)
+        self.assertEqual(raised.exception.cleanup, "unverified")
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_unverified_destination_cleanup_withholds_result(self):
+        self.runner.destination_clean = False
+        with self.assertRaises(StageError) as raised:
+            run_positive_transfer(self.identity, self.state, self.runner)
+        self.assertEqual(raised.exception.cleanup, "unverified")
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def test_destination_inventory_is_compared_independently(self):
+        self.runner.keep_stable = False
+        result = run_positive_transfer(self.identity, self.state, self.runner)
+        self.assertIs(result.disposition, Disposition.UNDETERMINED)
+
+    def test_destination_must_confirm_transfer(self):
+        self.runner.verified = False
+        result = run_positive_transfer(self.identity, self.state, self.runner)
+        self.assertIs(result.disposition, Disposition.UNDETERMINED)

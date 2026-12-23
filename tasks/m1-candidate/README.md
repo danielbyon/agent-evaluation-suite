@@ -41,6 +41,28 @@ supplied source and destination observations. A successful local copy alone
 cannot establish guest transfer. The omission control leaves out
 `Extra.swift` from the start. An I/O failure aborts staging without a receipt.
 
+## Phased positive control
+
+`run_positive_transfer` runs the positive fixture with a fake runner. The
+controller reserves a separate in-memory lease for each role. Each role
+receives one Tart directory option and must report cleanup for its own lease.
+
+1. The source writes the three payloads into an empty export directory and
+   reports its full inventory after the writer stops.
+2. After source cleanup, the host checks the exported names and bytes against
+   the fixed fixture. It compares the reconstructed inventory with the
+   independent source observation before copying any payload into the import.
+3. The host reads back the import. The destination gets only the `:ro` option,
+   applies the changes to a fresh baseline and reports its full inventory.
+4. After destination cleanup, the controller compares both staging reads with
+   the observations. The receipt retains the evidence and disposition. It
+   carries no grade.
+
+The controller releases the simulated reservations and temporary directories
+even if a role fails. Unconfirmed role cleanup blocks a completed receipt.
+The fake runner exercises ordinary local file I/O. It cannot verify effective
+guest permissions or actual guest teardown.
+
 ## How to read a result
 
 The test supplies a full source inventory separately from the captured changes.
