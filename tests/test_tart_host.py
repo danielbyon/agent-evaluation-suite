@@ -2,12 +2,18 @@
 
 import hashlib
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from aes_m1.tart_host import _FileStamp, _OwnedHostObservation, _ProvisionedFiles
+from aes_m1.native_swift import FixtureState, StageError
+from aes_m1.tart_admission import VerifiedNativeInputs, _BaseSlotCustody, inspect_preboot
+from aes_m1.tart_host import (
+    _ExactBaseDiagnostic, _FileStamp, _OwnedHostObservation, _ProvisionedFiles, _diagnose_exact_base,
+)
 
 
 def _fixture_env(workspace):
@@ -36,6 +42,7 @@ class LocalObservationFixture(unittest.TestCase):
         self.base = self.workspace / "vms" / "aes-m1-base-test"
         self.base.mkdir(parents=True, mode=0o700)
         self.workspace.chmod(0o700)
+        self.base.parent.chmod(0o700)
         tools = root / "tools"
         tools.mkdir(mode=0o700)
         self.binary = tools / "tart"
@@ -64,6 +71,193 @@ class LocalObservationFixture(unittest.TestCase):
         )
         self.receipt = receipt
         self.observer = _OwnedHostObservation(self.preboot, receipt)
+
+
+class ExactBaseDiagnosticTests(LocalObservationFixture):
+    def setUp(self):
+        super().setUp()
+        self.state = FixtureState()
+        self.vms = self.base.parent
+        self.target = self.vms / "aes-m1-base-absent"
+        self.expected = VerifiedNativeInputs(
+            lease=self.state.allocate("aes-m1-trial-" + "e" * 32),
+            private_parent=self.workspace.parent, workspace=self.workspace,
+            owner_uid=self.uid, base_name=self.target.name, upstream_digest=self.digest,
+            tart_path=self.binary, tart_digest=self.launcher_digest,
+        )
+        info = self.vms.stat()
+        self.vms_identity = (info.st_dev, info.st_ino)
+        self.archive = "sha256:" + "4" * 64
+        self.custody = _BaseSlotCustody(
+            expected=self.expected, archive_digest=self.archive,
+            official_signature_verified=True, operator_provenance_verified=True,
+            workspace_identity=self.preboot.directory_identity, vms_identity=self.vms_identity,
+            launcher_stamp=self.receipt.archive_launcher,
+        )
+
+    def diagnose(self, **changes):
+        return _diagnose_exact_base(
+            self.state, replace(self.expected, **changes),
+            workspace_identity=self.preboot.directory_identity,
+            vms_identity=self.vms_identity, launcher_stamp=self.receipt.archive_launcher,
+        )
+
+    def assert_preboot_refusal(self, source, stage="native_preflight"):
+        with self.assertRaises(StageError) as raised:
+            inspect_preboot(self.state, self.expected, self.archive, source)
+        self.assertEqual(raised.exception.stage, stage)
+        self.assertEqual(raised.exception.cleanup, "not_attempted")
+        self.assertIsNone(raised.exception.outcome)
+
+    def test_preboot_reports_only_exact_absence_without_execution_or_grade(self):
+        with (
+            patch("subprocess.Popen", side_effect=AssertionError),
+            patch("socket.socket", side_effect=AssertionError),
+            patch("aes_m1.tart_host._OwnedTartOps", side_effect=AssertionError),
+            patch("aes_m1.tart_admission.PrebootMatch", side_effect=AssertionError),
+        ):
+            self.assert_preboot_refusal(self.custody, "provisioning")
+            self.assertEqual(list(self.vms.iterdir()), [self.base])
+            self.target.mkdir(mode=0o700)
+            self.assert_preboot_refusal(self.custody)
+
+    def test_preboot_rejects_unbound_custody_before_lookup(self):
+        foreign = FixtureState().allocate(self.expected.lease.name)
+        with patch("aes_m1.tart_host._diagnose_exact_base", side_effect=AssertionError):
+            for changes in (
+                {"expected": replace(self.expected, lease=foreign)},
+                {"expected": replace(self.expected, base_name=self.base.name)},
+                {"expected": replace(self.expected, upstream_digest=self.archive)},
+                {"archive_digest": self.digest},
+                {"official_signature_verified": False},
+                {"operator_provenance_verified": False},
+            ):
+                with self.subTest(changes=changes):
+                    self.assert_preboot_refusal(replace(self.custody, **changes))
+            self.assert_preboot_refusal(None)
+
+    def test_preboot_rejects_changed_custody_and_ambiguous_entry(self):
+        for changes in (
+            {"workspace_identity": self.vms_identity},
+            {"vms_identity": self.custody.workspace_identity},
+            {"launcher_stamp": replace(self.custody.launcher_stamp, size=0)},
+        ):
+            with self.subTest(changes=changes):
+                self.assert_preboot_refusal(replace(self.custody, **changes))
+        self.target.symlink_to(self.vms / "missing")
+        self.assert_preboot_refusal(self.custody)
+        self.target.unlink()
+        self.binary.unlink()
+        self.assert_preboot_refusal(self.custody)
+
+    def test_only_exact_absence_reports_provisioning_without_execution(self):
+        with (
+            patch("subprocess.Popen", side_effect=AssertionError) as spawn,
+            patch("socket.socket", side_effect=AssertionError) as network,
+            patch("aes_m1.tart_host._OwnedTartOps", side_effect=AssertionError) as operations,
+        ):
+            result = self.diagnose()
+        self.assertIs(result, _ExactBaseDiagnostic.ABSENT)
+        self.assertEqual(result.value, "provisioning")
+        spawn.assert_not_called()
+        network.assert_not_called()
+        operations.assert_not_called()
+        self.assertEqual(list(self.vms.iterdir()), [self.base])
+
+    def test_absence_check_reads_only_the_approved_launcher(self):
+        decoy = self.vms / "aes-m1-base-decoy"
+        decoy.write_bytes(b"synthetic decoy")
+        decoy_info = decoy.stat()
+        launcher = self.receipt.archive_launcher
+        real_read = os.read
+        identities = set()
+        bytes_read = 0
+
+        def observe_read(fd, size):
+            nonlocal bytes_read
+            info = os.fstat(fd)
+            identities.add((info.st_dev, info.st_ino))
+            data = real_read(fd, size)
+            bytes_read += len(data)
+            return data
+
+        with patch("os.read", side_effect=observe_read):
+            self.assertIs(self.diagnose(), _ExactBaseDiagnostic.ABSENT)
+        self.assertNotIn((decoy_info.st_dev, decoy_info.st_ino), identities)
+        self.assertEqual(identities, {(launcher.device, launcher.inode)})
+        self.assertEqual(bytes_read, launcher.size)
+
+    def test_existing_base_file_and_dangling_link_never_prove_absence(self):
+        self.assertIs(self.diagnose(base_name=self.base.name), _ExactBaseDiagnostic.UNVERIFIED)
+        self.target.touch()
+        self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+        self.target.unlink()
+        self.target.symlink_to(self.vms / "missing")
+        self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+
+    def test_invalid_inputs_and_missing_launcher_are_refused(self):
+        for changes in (
+            {"owner_uid": self.uid + 1}, {"base_name": "../other"},
+            {"tart_digest": "sha256:" + "0" * 64},
+        ):
+            with self.subTest(**changes):
+                self.assertIs(self.diagnose(**changes), _ExactBaseDiagnostic.UNVERIFIED)
+        self.binary.unlink()
+        self.assertEqual(self.diagnose().value, "native_preflight")
+
+    def test_released_lease_cannot_observe_a_missing_base(self):
+        self.state.release(self.expected.lease)
+        self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+
+    def test_wrong_mode_missing_and_replaced_parent_are_refused(self):
+        self.vms.chmod(0o750)
+        self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+        self.vms.rename(self.workspace / "old")
+        self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+        self.vms.mkdir(mode=0o700)
+        self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+
+    def test_parent_replaced_during_lookup_invalidates_absence(self):
+        real_stat = os.stat
+
+        def lookup(name, *args, **kwargs):
+            if name == self.target.name:
+                self.vms.rename(self.workspace / "old")
+                self.vms.mkdir(mode=0o700)
+                self.target.mkdir(mode=0o700)
+            return real_stat(name, *args, **kwargs)
+
+        with patch("os.stat", side_effect=lookup):
+            self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+        self.assertTrue(self.target.is_dir())
+
+    def test_unowned_parent_is_refused(self):
+        real_fstat = os.fstat
+
+        def foreign_parent(fd):
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) == self.vms_identity:
+                return SimpleNamespace(
+                    st_dev=info.st_dev, st_ino=info.st_ino,
+                    st_uid=self.uid + 1, st_mode=info.st_mode,
+                )
+            return info
+
+        with patch("os.fstat", side_effect=foreign_parent):
+            self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+
+    def test_denied_or_failed_entry_lookup_is_refused(self):
+        real_stat = os.stat
+
+        def lookup(name, *args, **kwargs):
+            if name == self.target.name:
+                raise error
+            return real_stat(name, *args, **kwargs)
+
+        for error in (PermissionError(), OSError(), FileNotFoundError()):
+            with self.subTest(error=error), patch("os.stat", side_effect=lookup) as observe:
+                self.assertIs(self.diagnose(), _ExactBaseDiagnostic.UNVERIFIED)
+                self.assertEqual(observe.call_args.args[0], self.target.name)
 
 
 class LocalObservationTests(LocalObservationFixture):

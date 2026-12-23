@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from enum import Enum
 import errno
 import fcntl
 import hashlib
@@ -22,7 +23,7 @@ import time
 
 from .native_swift import _TRIAL_NAME, FixtureState, StageError
 from .tart import _ChannelWitness, clone_arguments, launch_arguments, owned_arguments
-from .tart_admission import PrebootMatch
+from .tart_admission import PrebootMatch, VerifiedNativeInputs, _reserved_workspace
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -211,6 +212,76 @@ def _force_clone_flat(source, parent, name, uid, expected_id, expected_files, cl
                    for member, (created, copy) in zip(_BASE_FILES, created_files, strict=True))
         ):
             raise ValueError("clone did not remain in custody")
+
+
+class _ExactBaseDiagnostic(Enum):
+    ABSENT = "provisioning"
+    UNVERIFIED = "native_preflight"
+
+
+def _diagnose_exact_base(
+    state: FixtureState,
+    expected: VerifiedNativeInputs,
+    *,
+    workspace_identity: tuple[int, int],
+    vms_identity: tuple[int, int],
+    launcher_stamp: _FileStamp,
+) -> _ExactBaseDiagnostic:
+    """Check for a missing local image using identities verified by the operator.
+
+    Private preflight treats only ENOENT for the reserved base name as a
+    provisioning failure. An existing entry still needs full custody checks.
+    """
+    refused = _ExactBaseDiagnostic.UNVERIFIED
+    uid = expected.owner_uid
+    launcher = expected.tart_path
+    try:
+        workspace = _reserved_workspace(state, expected)
+        if uid != os.geteuid() or expected.private_parent not in launcher.parents:
+            return refused
+        with (
+            _directory(expected.private_parent) as root,
+            _directory(workspace) as work,
+            _directory(workspace / "vms") as vms,
+            _directory(launcher.parent) as parent,
+        ):
+            root_info, work_info, vms_info, parent_info = map(os.fstat, (root, work, vms, parent))
+            if (
+                _id(work_info) != workspace_identity or _id(vms_info) != vms_identity
+                or not _owned(parent_info, uid)
+                or any(not _owned(d, uid) or stat.S_IMODE(d.st_mode) != 0o700
+                       for d in (root_info, work_info, vms_info))
+            ):
+                return refused
+            with _file(parent, launcher.name, uid) as (fd, stamp):
+                if (
+                    stamp != launcher_stamp or not stamp.mode & stat.S_IXUSR
+                    or _sha(fd, stamp, 128 * 1024 * 1024) != expected.tart_digest
+                    or not _stable(parent, launcher.name, fd, stamp)
+                ):
+                    return refused
+                try:
+                    os.stat(expected.base_name, dir_fd=vms, follow_symlinks=False)
+                except FileNotFoundError as exc:
+                    if exc.errno != errno.ENOENT:
+                        return refused
+                else:
+                    return refused
+
+                # Reject a lookup through a directory replaced during observation.
+                for path, original in (
+                    (expected.private_parent, root_info), (workspace, work_info),
+                    (workspace / "vms", vms_info), (launcher.parent, parent_info),
+                ):
+                    with _directory(path) as current:
+                        if _FileStamp.from_stat(os.fstat(current)) != _FileStamp.from_stat(original):
+                            return refused
+                if not _stable(parent, launcher.name, fd, stamp):
+                    return refused
+                state.require(expected.lease)
+                return _ExactBaseDiagnostic.ABSENT
+    except (OSError, ValueError, StageError):
+        return refused
 
 
 class _OwnedHostObservation:

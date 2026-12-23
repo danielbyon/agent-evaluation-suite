@@ -6,10 +6,13 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 import re
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from .native_swift import _BASE_NAME, FixtureLease, FixtureState, StageError
 from .tart import TART_REVISION, TART_VERSION
+
+if TYPE_CHECKING:
+    from .tart_host import _FileStamp
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -152,6 +155,23 @@ class PreStagedEvidenceSource(Protocol):
     def inspect(self, workspace: Path, tart_path: Path) -> ObservedPreStagedBase | None: ...
 
 
+@dataclass(frozen=True)
+class _BaseSlotCustody:
+    """Operator-verified inputs for checking one reserved slot before an image exists.
+
+    The operator binds the launcher and its signed archive to the approved
+    inputs independently of the lookup. These facts cannot admit a guest.
+    """
+
+    expected: VerifiedNativeInputs
+    archive_digest: str
+    official_signature_verified: bool
+    operator_provenance_verified: bool
+    workspace_identity: tuple[int, int]
+    vms_identity: tuple[int, int]
+    launcher_stamp: _FileStamp
+
+
 def _observe_pre_staged_base(
     state: FixtureState,
     expected: VerifiedNativeInputs,
@@ -205,9 +225,29 @@ def inspect_preboot(
     state: FixtureState,
     expected: VerifiedNativeInputs,
     approved_archive_digest: str | None,
-    source: PreStagedEvidenceSource | None = None,
+    source: PreStagedEvidenceSource | _BaseSlotCustody | None = None,
 ) -> PrebootMatch:
-    """Establish local provenance and ownership, never guest or network facts."""
+    """Require positive staging evidence for admission. Slot custody can only refuse."""
+    if isinstance(source, _BaseSlotCustody):
+        from .tart_host import _ExactBaseDiagnostic, _diagnose_exact_base
+
+        if (
+            source.expected != expected
+            or not isinstance(approved_archive_digest, str)
+            or not _DIGEST.fullmatch(approved_archive_digest)
+            or source.archive_digest != approved_archive_digest
+            or source.official_signature_verified is not True
+            or source.operator_provenance_verified is not True
+        ):
+            raise _refused()
+        diagnostic = _diagnose_exact_base(
+            state, expected, workspace_identity=source.workspace_identity,
+            vms_identity=source.vms_identity, launcher_stamp=source.launcher_stamp,
+        )
+        if diagnostic is _ExactBaseDiagnostic.ABSENT:
+            raise StageError("provisioning", cleanup="not_attempted")
+        raise _refused()
+
     evidence = _observe_pre_staged_base(state, expected, approved_archive_digest, source)
     local = _validate_local_base(state, expected, evidence.staged)
     base_identity = evidence.base_directory_identity
