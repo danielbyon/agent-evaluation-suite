@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from threading import Lock
-from typing import Protocol
+from typing import Callable, Protocol
 
 _LOCAL_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _BASE_NAME = re.compile(r"aes-m1-base-[a-z0-9]{1,36}")
@@ -108,10 +108,14 @@ class FixtureClient(Protocol):
 class Guest:
     """At most one clone from a named local base, never a registry reference."""
 
-    def __init__(self, client: FixtureClient, base: str, name: str):
+    def __init__(
+        self, client: FixtureClient, base: str, name: str,
+        on_allocated: Callable[[FixtureLease], None] | None = None,
+    ):
         if not _BASE_NAME.fullmatch(base) or not _TRIAL_NAME.fullmatch(name):
             raise StageError("provisioning")
         self._client, self.base, self.name = client, base, name
+        self._on_allocated = on_allocated
         self._lease: FixtureLease | None = None
         self._launch_attempted = False
         self._started_once = False
@@ -146,6 +150,8 @@ class Guest:
             if lease.name != self.name:
                 raise StageError("provisioning", cleanup="unverified")
             self._lease = lease
+            if self._on_allocated is not None:
+                self._on_allocated(lease)
             self._launch_attempted = True
             self._client.start(lease)
             identity = self._invoke(

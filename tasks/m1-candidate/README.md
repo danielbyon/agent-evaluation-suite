@@ -85,6 +85,22 @@ with both host reads. Only verified teardown and removal of the two owned
 directories allow it to clear the operation marker and return a receipt.
 An unresolved operation requires operator reconciliation before reuse.
 
+Before an owned positive control starts, the host creates one private attempt
+receipt in the task worktree. It records the attempt, revision, contract,
+workspace and base identities. It records each scratch and guest acquisition
+intent before acquisition, then adds verified identities and lifecycle
+outcomes only after the controller observes them. Updates use a bounded
+private file, atomic replacement and synchronization. A failed update stops
+further acquisition. Once the operation marker is set, later failures leave it
+held. Pending outcomes stay unknown. The receipt reaches `cleanup_verified`
+before the controller attempts to clear the one-byte operation marker. It
+records no marker-clear state. The one-byte marker shows whether the workspace
+remains held. The receipt supports operator reconciliation and
+grants no authority to adopt or delete resources, retry, reuse the workspace
+or clear the marker. An abrupt interruption between acquisition and its
+identity update can leave ownership unknown. Unit tests exercise these record
+rules with synthetic processes, not abrupt process termination.
+
 The unit tests use simulated processes and ordinary synthetic files. They
 cannot establish that a guest mounted a share or enforced read-only access.
 

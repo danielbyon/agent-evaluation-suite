@@ -1,11 +1,12 @@
 """Exercise the owned controller with tiny ordinary files and inert Tart doubles."""
 
+import json
 import os
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from aes_m1.candidate import Disposition
-from aes_m1.candidate_native import _run_owned_positive
+from aes_m1.candidate import CaptureIdentity, Disposition
+from aes_m1.candidate_native import _AttemptReceipt, _run_owned_positive
 from aes_m1.native_swift import FixtureState, StageError, _IDENTITY, _METADATA
 from aes_m1.tart import launch_arguments
 from aes_m1.tart_admission import PrebootMatch, StagedBaseMatch
@@ -67,6 +68,10 @@ class _FixtureHost(_OwnedTartOps):
         return fd == 7
 
     def spawn(self, argv, **kwargs):
+        role = ("export", "import")[len(self._state.launches)]
+        evidence = self._state.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        snapshot = json.loads(evidence.read_text())
+        assert snapshot["guest"][role]["state"] == "allocated"
         self._state.launches.append(argv[1:])
         return _FakeProcess()
 
@@ -129,6 +134,9 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.state.unexpected_source = False
         self.state.payload_modes = []
         self.state.placeholder_mode = None
+        self.evidence_root = self.workspace / "attempt-evidence"
+        self.evidence_root.mkdir(mode=0o700)
+        self.state.evidence_root = self.evidence_root
         lease = self.state.allocate("aes-m1-trial-" + "a" * 32)
         self.admission = PrebootMatch(
             StagedBaseMatch(lease, self.workspace, self.base.name),
@@ -143,10 +151,43 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         with (
             patch("aes_m1.candidate_native._OwnedTartOps", _FixtureHost),
             patch("aes_m1.tart._DiscardPeer", _FakePeer),
+            patch("aes_m1.candidate_native._EVIDENCE_ROOT", self.evidence_root),
         ):
             return _run_owned_positive(
                 self.admission, self.receipt, self.state, _REVISION, _ATTEMPT,
             )
+
+    def test_receipt_sync_failure_closes_temporary_descriptor(self):
+        receipt = _AttemptReceipt(self.evidence_root, _REVISION, CaptureIdentity(_ATTEMPT), (3, 4))
+        real_open = os.open
+        temporary_fds = []
+        failure = OSError("synthetic receipt sync failure")
+
+        def track_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if type(path) is str and path.endswith(".tmp"):
+                temporary_fds.append(fd)
+            return fd
+
+        try:
+            receipt.snapshot["stage"] = "held"
+            with (
+                patch("aes_m1.candidate_native.os.open", side_effect=track_open),
+                patch("aes_m1.candidate_native.os.fsync", side_effect=failure),
+                self.assertRaises(OSError) as failed,
+            ):
+                receipt.write()
+            self.assertIs(failed.exception, failure)
+            self.assertEqual(len(temporary_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(temporary_fds[0])
+            self.assertEqual(
+                json.loads((self.evidence_root / receipt.name).read_text())["stage"],
+                "preflight",
+            )
+            self.assertFalse(any(path.name.endswith(".tmp") for path in self.evidence_root.iterdir()))
+        finally:
+            receipt.close()
 
     def test_two_scoped_roles_and_verified_teardown(self):
         result = self.transfer()
@@ -156,6 +197,18 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(result.source.files, result.destination.files)
         self.assertEqual(result.staging.exported, result.staging.imported)
         self.assertEqual(self.state.payload_modes, [0o600] * len(_PAYLOAD))
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
+        snapshot = json.loads(evidence.read_text())
+        self.assertEqual(snapshot["stage"], "cleanup_verified")
+        for role in ("export", "import"):
+            scratch = snapshot["scratch"][role]
+            self.assertEqual(scratch["state"], "removed_verified")
+            self.assertIsInstance(scratch["name"], str)
+            self.assertEqual(len(scratch["directory_id"]), 2)
+            self.assertTrue(all(type(value) is int for value in scratch["directory_id"]))
+        self.assertEqual(snapshot["guest"]["export"]["state"], "deleted_verified")
+        self.assertEqual(snapshot["guest"]["import"]["state"], "deleted_verified")
         source, destination = self.state.operations
         self.assertNotEqual(source[0], destination[0])
         self.assertIn("cd '/Volumes/My Shared Files/export'", source[1])
@@ -198,6 +251,9 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertFalse(self.export.exists())
         self.assertFalse(self.staging.exists())
         self.assertEqual(len(self.state.launches), 2)
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        self.assertEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
+        evidence.unlink()
         with self.assertRaises(StageError) as held:
             self.transfer()
         self.assertEqual(held.exception.stage, "native_preflight")
@@ -231,6 +287,28 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(failed.exception.stage, "capture")
         self.assertEqual(len(self.state.launches), 1)
         self.assertFalse(list(self.staging.iterdir()))
+
+    def test_allocation_receipt_failure_cleans_owned_clone_before_launch(self):
+        original_write = _AttemptReceipt.write
+
+        def fail_after_allocation(receipt):
+            if receipt.snapshot["guest"]["export"]["state"] == "allocated":
+                raise OSError("synthetic receipt sync failure")
+            original_write(receipt)
+
+        with patch("aes_m1.candidate_native._AttemptReceipt.write", fail_after_allocation):
+            with self.assertRaises(StageError) as failed:
+                self.transfer()
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.state.launches, [])
+        self.assertEqual(self.state.operations, [])
+        self.assertEqual(list(self.base.parent.iterdir()), [self.base])
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertTrue(self.export.is_dir())
+        self.assertTrue(self.staging.is_dir())
+        snapshot = json.loads((self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json").read_text())
+        self.assertEqual(snapshot["guest"]["export"]["state"], "allocation_pending")
+        self.assertNotIn("directory_id", snapshot["guest"]["export"])
 
     def test_unexpected_source_directory_entry_refuses_capture_and_retains_custody(self):
         self.state.unexpected_source = True
@@ -283,6 +361,9 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(failed.exception.cleanup, "unverified")
         self.assertEqual(self.marker.read_bytes(), b"1")
         self.assertEqual(len(self.state.launches), 2)
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        self.assertEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
+        evidence.unlink()
         with self.assertRaises(StageError) as held:
             self.transfer()
         self.assertEqual(held.exception.stage, "native_preflight")

@@ -2,10 +2,12 @@
 
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
+import json
 import os
 import re
 import secrets
 import stat
+from pathlib import Path
 
 from .candidate import (
     CaptureIdentity, CapturedCandidate, Disposition, File, Operation,
@@ -22,7 +24,94 @@ from .tart_host import (
 
 
 _PAYLOADS = {c.path.split("/")[1]: c for c in _CHANGES if c.operation is not Operation.DELETE}
+_EVIDENCE_ROOT = Path(__file__).resolve().parents[2]
 
+
+class _AttemptReceipt:
+    """Persist bounded host observations for one positive-control attempt."""
+
+    def __init__(self, root: Path, revision: str, identity: CaptureIdentity, workspace_id: tuple[int, int]):
+        self.name = f".aes-m1-custody-{identity.attempt}.json"
+        self.snapshot = {
+            "schema": "aes-m1-custody-v1", "revision": revision,
+            "attempt": identity.attempt, "contract": identity.contract,
+            "workspace_id": list(workspace_id), "baseline_id": None,
+            "scratch": {role.value: {"state": "unknown"} for role in _Role},
+            "guest": {role.value: {"state": "unknown"} for role in _Role},
+            "stage": "preflight",
+        }
+        self.directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory_info = os.fstat(self.directory)
+        if not stat.S_ISDIR(directory_info.st_mode) or not _owned(directory_info, os.getuid()):
+            os.close(self.directory)
+            raise StageError("native_preflight", cleanup="not_attempted")
+        self.directory_id = _id(directory_info)
+        self.receipt_id = None
+        try:
+            self.write()
+        except BaseException:
+            os.close(self.directory)
+            raise
+
+    def write(self) -> None:
+        """Atomically replace one private bounded snapshot and sync its directory."""
+        if _id(os.fstat(self.directory)) != self.directory_id:
+            raise StageError("cleanup", cleanup="unverified")
+        data = json.dumps(self.snapshot, sort_keys=True, separators=(",", ":")).encode("ascii")
+        if len(data) > 4096:
+            raise StageError("cleanup", cleanup="unverified")
+        if self.receipt_id is None:
+            try:
+                os.stat(self.name, dir_fd=self.directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise StageError("native_preflight", cleanup="unverified")
+        else:
+            current = os.stat(self.name, dir_fd=self.directory, follow_symlinks=False)
+            if (
+                _id(current) != self.receipt_id or not stat.S_ISREG(current.st_mode)
+                or current.st_uid != os.getuid() or stat.S_IMODE(current.st_mode) != 0o600
+                or current.st_nlink != 1
+            ):
+                raise StageError("cleanup", cleanup="unverified")
+        temporary = f".aes-m1-custody-{self.snapshot['attempt']}-{secrets.token_hex(8)}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                     dir_fd=self.directory)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    raise OSError("short custody receipt write")
+                view = view[count:]
+            os.fsync(fd)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != len(data)):
+                raise StageError("cleanup", cleanup="unverified")
+            os.close(fd)
+            fd = -1
+            os.replace(temporary, self.name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
+            self.receipt_id = _id(info)
+            os.fsync(self.directory)
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except BaseException:
+                    # Cleanup must not replace the failure that made this write uncertain.
+                    pass
+            try:
+                os.unlink(temporary, dir_fd=self.directory)
+            except BaseException:
+                # Keep the original failure visible; the marker remains the reuse hold.
+                pass
+            raise
+
+    def close(self) -> None:
+        os.close(self.directory)
 
 @dataclass(frozen=True)
 class _CompletedRole:
@@ -136,6 +225,7 @@ class _PositiveTart(_LocalTart):
 
 def _run_role(
     owner: _OwnedTartOps, scratch: _Scratch, identity: CaptureIdentity, revision: str, name: str,
+    receipt: _AttemptReceipt,
 ) -> _CompletedRole:
     """Use a fresh one-shot host under the same exclusive operation lock."""
     owner._active()
@@ -146,15 +236,41 @@ def _run_role(
         host._lock = os.dup(owner._lock)
         stack.push(host)
         client = _PositiveTart(owner, host, scratch, identity, revision)
-        with closing(Guest(client, owner._p.local.base_name, name)) as guest:
+        role = scratch.role.value
+        receipt.snapshot["guest"][role] = {"state": "allocation_pending", "name": name}
+        receipt.write()
+
+        def record_allocation(lease: FixtureLease) -> None:
+            placement = client._positive
+            allocated = client._owned_identity
+            if (
+                placement is None or placement.lease is not lease
+                or type(allocated) is not tuple or len(allocated) != 2
+                or any(type(value) is not int or value <= 0 for value in allocated)
+            ):
+                raise StageError("provisioning", cleanup="unverified")
+            receipt.snapshot["guest"][role] = {
+                "state": "allocated", "name": name,
+                "directory_id": list(allocated),
+            }
+            receipt.write()
+
+        with closing(Guest(client, owner._p.local.base_name, name,
+                           on_allocated=record_allocation)) as guest:
             guest.start()
+            receipt.snapshot["guest"][role]["state"] = "started"
+            receipt.write()
             placement = client._positive
             if placement is None:
                 raise StageError("receipt")
             files = placement.observe(guest._invoke(placement.operation, "capture"))
+            receipt.snapshot["guest"][role]["state"] = "operation_verified"
+            receipt.write()
         host._active()
         if host._allocated is not None or host.present(client._vm(name)):
             raise StageError("cleanup", cleanup="unverified")
+        receipt.snapshot["guest"][role]["state"] = "deleted_verified"
+        receipt.write()
     owner._state.release(placement.lease)
     return _CompletedRole(placement, files)
 
@@ -181,6 +297,21 @@ def _run_owned_positive(
     if len(set(names)) != 2:
         raise StageError("native_preflight")
 
+    receipt = _AttemptReceipt(
+        _EVIDENCE_ROOT, revision, identity, preboot.directory_identity,
+    )
+    try:
+        return _run_owned_positive_with_receipt(preboot, provision, state, revision, attempt,
+                                                identity, names, receipt)
+    finally:
+        receipt.close()
+
+
+def _run_owned_positive_with_receipt(
+    preboot: PrebootMatch, provision: _ProvisionedFiles, state: FixtureState,
+    revision: str, attempt: str, identity: CaptureIdentity, names: tuple[str, str],
+    receipt_state: _AttemptReceipt,
+) -> NativeTransferReceipt:
     with _OwnedTartOps(preboot, provision, state=state) as owner, ExitStack() as stack:
         client = _LocalTart(preboot, state, owner)
         inventory = Guest(client, preboot.local.base_name, names[0])
@@ -191,10 +322,14 @@ def _run_owned_positive(
             raise StageError("native_preflight")
         try:
             owner._guard(True)
+            receipt_state.snapshot["stage"] = "held"
+            receipt_state.snapshot["baseline_id"] = list(preboot.base_directory_identity)
+            receipt_state.write()
             export, staging = (
-                _Scratch(parent, preboot.owner_uid, attempt, role, stack) for role in _Role
+                _create_scratch(parent, preboot.owner_uid, attempt, role, stack, receipt_state)
+                for role in _Role
             )
-            source = _run_role(owner, export, identity, revision, names[0])
+            source = _run_role(owner, export, identity, revision, names[0], receipt_state)
             observed = SourceObservation(identity, source.files, True, True)
             exported = export.read(identity)
             if not validate_capture(identity, observed, exported):
@@ -202,7 +337,7 @@ def _run_owned_positive(
             if inventory._local_names("cleanup") != {preboot.local.base_name}:
                 raise StageError("cleanup", cleanup="unverified")
             imported = staging.fill_import(exported)
-            destination = _run_role(owner, staging, identity, revision, names[1])
+            destination = _run_role(owner, staging, identity, revision, names[1], receipt_state)
             if staging.read(identity) != imported or export.read(identity) != exported:
                 raise StageError("capture")
             receipt = StagingReceipt(exported, imported)
@@ -218,8 +353,15 @@ def _run_owned_positive(
                 or not client._base_matches()
             ):
                 raise StageError("cleanup", cleanup="unverified")
+            receipt_state.snapshot["stage"] = "scratch_removal_pending"
+            receipt_state.write()
             export.remove()
+            receipt_state.snapshot["scratch"]["export"]["state"] = "removed_verified"
+            receipt_state.write()
             staging.remove()
+            receipt_state.snapshot["scratch"]["import"]["state"] = "removed_verified"
+            receipt_state.snapshot["stage"] = "cleanup_verified"
+            receipt_state.write()
             try:
                 owner._guard(False)
             except OSError as exc:
@@ -238,3 +380,17 @@ def _run_owned_positive(
             stage = exc.stage if isinstance(exc, StageError) else "capture"
             raise StageError(stage, cleanup="unverified") from exc
         return NativeTransferReceipt(revision, identity, source, destination, receipt, result)
+
+
+def _create_scratch(
+    parent: int, uid: int, attempt: str, role: _Role, stack: ExitStack,
+    receipt_state: _AttemptReceipt,
+) -> _Scratch:
+    receipt_state.snapshot["scratch"][role.value] = {"state": "creation_pending"}
+    receipt_state.write()
+    scratch = _Scratch(parent, uid, attempt, role, stack)
+    receipt_state.snapshot["scratch"][role.value] = {
+        "state": "created", "name": scratch.name, "directory_id": list(scratch.identity),
+    }
+    receipt_state.write()
+    return scratch
