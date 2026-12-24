@@ -92,10 +92,15 @@ class _FixtureHost(_OwnedTartOps):
             if role == "export":
                 assert not list(directory.iterdir())
                 for filename, data in _PAYLOAD.items():
-                    with (directory / filename).open("xb") as file:
+                    fd = os.open(directory / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as file:
                         file.write(data)
+                    self._state.payload_modes.append((directory / filename).stat().st_mode & 0o777)
                 if self._state.unexpected_source:
-                    (directory / "Report.txt").write_bytes(b"harmless test placeholder\n")
+                    fd = os.open(directory / "Report.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as file:
+                        file.write(b"harmless test placeholder\n")
+                    self._state.placeholder_mode = (directory / "Report.txt").stat().st_mode & 0o777
             elif role == "import":
                 assert not (self._base.parent / self._state.operations[0][0]).exists()
                 assert {p.name: p.read_bytes() for p in directory.iterdir()} == _PAYLOAD
@@ -122,6 +127,8 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.state.missing_stable = None
         self.state.incomplete = False
         self.state.unexpected_source = False
+        self.state.payload_modes = []
+        self.state.placeholder_mode = None
         lease = self.state.allocate("aes-m1-trial-" + "a" * 32)
         self.admission = PrebootMatch(
             StagedBaseMatch(lease, self.workspace, self.base.name),
@@ -148,6 +155,7 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(result.identity.attempt, _ATTEMPT)
         self.assertEqual(result.source.files, result.destination.files)
         self.assertEqual(result.staging.exported, result.staging.imported)
+        self.assertEqual(self.state.payload_modes, [0o600] * len(_PAYLOAD))
         source, destination = self.state.operations
         self.assertNotEqual(source[0], destination[0])
         self.assertIn("cd '/Volumes/My Shared Files/export'", source[1])
@@ -170,6 +178,31 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(self.marker.read_bytes(), b"")
         self.assertEqual(list(self.base.parent.iterdir()), [self.base])
         self.state.require(self.admission.local.lease)
+
+    def test_interrupted_final_marker_sync_restores_hold_and_propagates(self):
+        sync = os.fsync
+        marker = self.marker
+        interruption = KeyboardInterrupt("synthetic marker sync interruption")
+
+        def sync_fixture(fd):
+            info = os.fstat(fd)
+            if info.st_size == 0 and marker.exists() and os.path.samestat(info, marker.stat()):
+                raise interruption
+            sync(fd)
+
+        with patch("aes_m1.tart_host.os.fsync", side_effect=sync_fixture):
+            with self.assertRaises(KeyboardInterrupt) as failed:
+                self.transfer()
+        self.assertIs(failed.exception, interruption)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
+        self.assertEqual(len(self.state.launches), 2)
+        with self.assertRaises(StageError) as held:
+            self.transfer()
+        self.assertEqual(held.exception.stage, "native_preflight")
+        self.assertEqual(held.exception.cleanup, "unverified")
+        self.assertEqual(len(self.state.launches), 2)
 
     def test_unconfirmed_source_deletion_retains_marker_and_scratch(self):
         self.state.fail_delete = "export"
@@ -211,6 +244,8 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertFalse(list(self.staging.iterdir()))
         self.assertEqual(self.marker.read_bytes(), b"1")
         self.state.require(self.admission.local.lease)
+        self.assertEqual(self.state.payload_modes, [0o600] * len(_PAYLOAD))
+        self.assertEqual(self.state.placeholder_mode, 0o600)
 
     def test_independent_destination_disagreement_withholds_receipt(self):
         self.state.missing_stable = "import"

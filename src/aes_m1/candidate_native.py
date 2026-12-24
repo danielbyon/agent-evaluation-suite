@@ -227,6 +227,13 @@ def _run_owned_positive(
                 # the reconciliation hold while we still own the same lock.
                 owner._guard(True)
                 raise StageError("cleanup", cleanup="unverified") from exc
+            except BaseException:
+                # A catchable interruption after truncation still needs a hold.
+                try:
+                    owner._guard(True)
+                except BaseException as restore_error:
+                    raise StageError("cleanup", cleanup="unverified") from restore_error
+                raise
         except (OSError, ValueError, StageError) as exc:
             stage = exc.stage if isinstance(exc, StageError) else "capture"
             raise StageError(stage, cleanup="unverified") from exc
