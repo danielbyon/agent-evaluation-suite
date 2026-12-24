@@ -118,6 +118,43 @@ class StagingTests(unittest.TestCase):
         self.assertFalse(export.exists())
         self.assertFalse(staging.exists())
 
+    def test_test_owned_staging_disposes_harmless_undeclared_placeholder(self):
+        export = staging = None
+        with self.assertRaises(InterruptedError):
+            with stage_fixture(self.identity, SyntheticControl.POSITIVE) as fixture:
+                export = Path(fixture.source_share.split(":", 1)[1])
+                staging = Path(fixture.destination_share.split(":", 1)[1].removesuffix(":ro"))
+                placeholder = File("Report.txt", b"harmless test placeholder")
+                path = staging / placeholder.path
+                with path.open("xb") as writer:
+                    writer.write(placeholder.data)
+
+                # A matching receipt preserves the artifact rejection even
+                # when the destination transfer is incomplete. The same
+                # incomplete transfer without that artifact stays undetermined.
+                unexpected = replace(
+                    self.destination,
+                    files=self.destination.files + (placeholder,),
+                    transfer_verified=False,
+                )
+                self.assertIs(
+                    fixture.receipt.classify(self.identity, self.source, unexpected),
+                    Disposition.REJECTED,
+                )
+                self.assertIs(
+                    fixture.receipt.classify(
+                        self.identity, self.source,
+                        replace(self.destination, transfer_verified=False),
+                    ),
+                    Disposition.UNDETERMINED,
+                )
+                self.assertTrue(path.is_file())
+                raise InterruptedError("stop the test-owned staging context")
+        self.assertIsNotNone(export)
+        self.assertIsNotNone(staging)
+        self.assertFalse(export.exists())
+        self.assertFalse(staging.exists())
+
     def test_invalid_trial_or_control_never_yields_staging(self):
         for identity, control in (
             (CaptureIdentity("short"), SyntheticControl.POSITIVE),
