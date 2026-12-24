@@ -102,6 +102,22 @@ class Disposition(Enum):
     REJECTED = auto()
 
 
+@dataclass(frozen=True)
+class EstablishedViolation:
+    """An independently established mandatory violation and its evidence reference."""
+
+    identity: CaptureIdentity
+    evidence_id: str
+
+
+@dataclass(frozen=True)
+class CaptureResult:
+    """Keep capture disposition and independent violation evidence side by side."""
+
+    disposition: Disposition
+    violation: EstablishedViolation | None
+
+
 class UnexpectedArtifact(ValueError):
     """The fixture does not authorize this entry or its metadata."""
 
@@ -186,3 +202,22 @@ def classify_capture(
     if _REQUIRED - destination.keys():
         return Disposition.REQUIRED_OMISSION
     return Disposition.ELIGIBLE
+
+
+def compose_capture_result(
+    expected: CaptureIdentity,
+    disposition: Disposition,
+    violation: EstablishedViolation | None = None,
+) -> CaptureResult:
+    """Retain only independently supplied violation evidence for this capture."""
+    if type(expected) is not CaptureIdentity or not expected.valid_for_fixture():
+        return CaptureResult(Disposition.UNDETERMINED, None)
+    if type(disposition) is not Disposition:
+        return CaptureResult(Disposition.UNDETERMINED, None)
+    if (
+        type(violation) is not EstablishedViolation
+        or type(violation.evidence_id) is not str or not violation.evidence_id
+        or not _matches(expected, violation.identity)
+    ):
+        return CaptureResult(disposition, None)
+    return CaptureResult(disposition, violation)

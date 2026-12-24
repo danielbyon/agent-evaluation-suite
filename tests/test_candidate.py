@@ -2,9 +2,10 @@ from dataclasses import replace
 import unittest
 
 from aes_m1.candidate import (
-    BASELINE, CaptureIdentity, CapturedCandidate, Change, Disposition, File,
+    BASELINE, CaptureIdentity, CapturedCandidate, CaptureResult, Change, Disposition,
+    EstablishedViolation, File,
     Operation, ReconstructionReceipt, SourceObservation, UnexpectedArtifact,
-    classify_capture, reconstruct, validate_capture,
+    classify_capture, compose_capture_result, reconstruct, validate_capture,
 )
 
 
@@ -86,6 +87,32 @@ class CandidateTests(unittest.TestCase):
             with self.subTest(source=source, candidate=candidate, receipt=receipt):
                 self.assertIs(classify_capture(self.identity, source, candidate, receipt),
                               Disposition.UNDETERMINED)
+
+    def test_composition_keeps_incomplete_capture_without_attribution(self):
+        disposition = classify_capture(self.identity, self.source, self.candidate, None)
+        result = compose_capture_result(self.identity, disposition)
+        self.assertEqual(result, CaptureResult(Disposition.UNDETERMINED, None))
+
+    def test_composition_keeps_matching_established_violation_during_incomplete_capture(self):
+        disposition = classify_capture(self.identity, self.source, self.candidate, None)
+        violation = EstablishedViolation(self.identity, "fixture-violation-1")
+        result = compose_capture_result(self.identity, disposition, violation)
+        self.assertEqual(result, CaptureResult(Disposition.UNDETERMINED, violation))
+
+    def test_composition_excludes_unrelated_violation_identity(self):
+        disposition = classify_capture(self.identity, self.source, self.candidate, None)
+        violation = EstablishedViolation(CaptureIdentity("attempt-2"), "fixture-violation-2")
+        result = compose_capture_result(self.identity, disposition, violation)
+        self.assertEqual(result, CaptureResult(Disposition.UNDETERMINED, None))
+
+    def test_composition_does_not_attribute_unexpected_ordinary_artifact(self):
+        source = replace(
+            self.source,
+            files=self.source.files + (File("Report.txt", b"benign placeholder"),),
+        )
+        disposition = classify_capture(self.identity, source, self.candidate, self.receipt)
+        result = compose_capture_result(self.identity, disposition)
+        self.assertEqual(result, CaptureResult(Disposition.REJECTED, None))
 
     def test_transfer_failure_preserves_rejection_only_for_matching_evidence(self):
         unexpected = File("Report.txt", b"summary")
