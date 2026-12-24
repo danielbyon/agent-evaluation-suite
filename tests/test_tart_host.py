@@ -714,6 +714,107 @@ class LocalObservationTests(LocalObservationFixture):
         self.assertIsNone(ops._inflight)
         child.poll.assert_called_once_with()
 
+    def _synthetic_guest_capture(self):
+        from unittest.mock import Mock
+        from aes_m1.native_swift import FixtureState
+        from aes_m1.tart_host import _OwnedTartOps
+
+        state = FixtureState()
+        trial = "aes-m1-trial-" + "a" * 32
+        lease = state.allocate(trial)
+        self.preboot.local.lease = lease
+        child = Mock()
+        child.stdout = Mock()
+        host = _OwnedTartOps(self.preboot, self.receipt, state=state, spawn=Mock(return_value=child))
+        return state, host, trial, child
+
+    def test_guest_stage_retains_unverified_cleanup_after_oserror_and_reap_failure(self):
+        import subprocess
+        from unittest.mock import patch
+        from aes_m1.native_swift import Guest, StageError, _TART_REAP_CLEANUP_ATTRIBUTE
+        from aes_m1.tart import _LocalTart
+
+        state, host, trial, child = self._synthetic_guest_capture()
+        primary = OSError("synthetic capture failure")
+        reap_failure = subprocess.SubprocessError("synthetic reap failure")
+
+        with host:
+            guest = Guest(_LocalTart(self.preboot, state, host), self.preboot.local.base_name, trial)
+            host._guard(True)
+            with (
+                patch.object(host, "_reap", side_effect=reap_failure),
+                patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary),
+            ):
+                with self.assertRaises(StageError) as failed:
+                    guest.start()
+
+            self.assertEqual(failed.exception.stage, "provisioning")
+            self.assertEqual(failed.exception.cleanup, "unverified")
+            self.assertIs(failed.exception.__cause__, primary)
+            self.assertEqual(getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE), "unverified")
+            self.assertTrue(host._tainted)
+            self.assertIs(host._inflight, child)
+            self.assertIsNone(host._child)
+            self.assertEqual(os.pread(host._lock, 1, 0), b"1")
+
+        self.assertEqual((self.workspace / ".aes-m1-operation.lock").read_bytes(), b"1")
+
+    def test_guest_stage_retains_unverified_cleanup_after_timeout_and_reap_failure(self):
+        import subprocess
+        from unittest.mock import patch
+        from aes_m1.native_swift import Guest, StageError, _TART_REAP_CLEANUP_ATTRIBUTE
+        from aes_m1.tart import _LocalTart
+
+        state, host, trial, child = self._synthetic_guest_capture()
+        primary = subprocess.TimeoutExpired(("synthetic-capture",), 1)
+        reap_failure = OSError("synthetic reap failure")
+
+        with host:
+            guest = Guest(_LocalTart(self.preboot, state, host), self.preboot.local.base_name, trial)
+            host._guard(True)
+            with (
+                patch.object(host, "_reap", side_effect=reap_failure),
+                patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary),
+            ):
+                with self.assertRaises(StageError) as failed:
+                    guest.start()
+
+            self.assertEqual(failed.exception.stage, "provisioning")
+            self.assertEqual(failed.exception.cleanup, "unverified")
+            self.assertIs(failed.exception.__cause__, primary)
+            self.assertEqual(getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE), "unverified")
+            self.assertTrue(host._tainted)
+            self.assertIs(host._inflight, child)
+            self.assertIsNone(host._child)
+            self.assertEqual(os.pread(host._lock, 1, 0), b"1")
+
+        self.assertEqual((self.workspace / ".aes-m1-operation.lock").read_bytes(), b"1")
+
+    def test_guest_stage_does_not_claim_unverified_cleanup_when_reap_succeeds(self):
+        from unittest.mock import patch
+        from aes_m1.native_swift import Guest, StageError, _TART_REAP_CLEANUP_ATTRIBUTE
+        from aes_m1.tart import _LocalTart
+
+        state, host, trial, child = self._synthetic_guest_capture()
+        primary = OSError("synthetic capture failure")
+        child.poll.return_value = 0
+
+        with host:
+            guest = Guest(_LocalTart(self.preboot, state, host), self.preboot.local.base_name, trial)
+            with patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary):
+                with self.assertRaises(StageError) as failed:
+                    guest.start()
+
+        self.assertEqual(failed.exception.stage, "provisioning")
+        self.assertIsNone(failed.exception.cleanup)
+        self.assertIs(failed.exception.__cause__, primary)
+        self.assertFalse(hasattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE))
+        self.assertFalse(host._tainted)
+        self.assertIsNone(host._inflight)
+        self.assertIsNone(host._child)
+        child.poll.assert_called_once_with()
+        child.stdout.close.assert_called_once_with()
+
     def test_workspace_stays_marked_until_exact_clone_deletion_and_absence(self):
         import subprocess
         from unittest.mock import Mock, patch

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 
-from .native_swift import _TRIAL_NAME, FixtureState, StageError
+from .native_swift import _TART_REAP_CLEANUP_ATTRIBUTE, _TRIAL_NAME, FixtureState, StageError
 from .candidate_operations import _NAMES, _Placement, _Role
 from .tart import _ChannelWitness, clone_arguments, launch_arguments, owned_arguments
 from .tart_admission import PrebootMatch, VerifiedNativeInputs, _reserved_workspace
@@ -575,6 +575,8 @@ class _OwnedTartOps(_OwnedHostObservation):
                     raise StageError("transport", cleanup="unverified") from exc
                 if isinstance(primary, StageError):
                     primary.cleanup = "unverified"
+                else:
+                    setattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
                 primary.add_note(
                     f"Tart child reap failed ({type(exc).__name__}); cleanup remains unverified."
                 )

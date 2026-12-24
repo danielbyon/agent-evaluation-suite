@@ -14,6 +14,8 @@ from typing import Callable, Protocol
 _LOCAL_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _BASE_NAME = re.compile(r"aes-m1-base-[a-z0-9]{1,36}")
 _TRIAL_NAME = re.compile(r"aes-m1-trial-[a-f0-9]{32}")
+# The host adapter sets this only when child reaping failed.
+_TART_REAP_CLEANUP_ATTRIBUTE = "_aes_m1_tart_reap_cleanup"
 _IDENTITY = "/usr/bin/uname -s && /usr/bin/uname -m && /usr/bin/id -u"
 _METADATA = """set -eu
 export LC_ALL=C
@@ -125,7 +127,10 @@ class Guest:
         try:
             result = self._client.invoke(args)
         except (OSError, subprocess.SubprocessError) as exc:
-            raise StageError(stage) from exc
+            cleanup = getattr(exc, _TART_REAP_CLEANUP_ATTRIBUTE, None)
+            if cleanup != "unverified":
+                cleanup = None
+            raise StageError(stage, cleanup=cleanup) from exc
         if result.returncode or len(result.stdout) > 4096:
             raise StageError(stage)
         return result.stdout
