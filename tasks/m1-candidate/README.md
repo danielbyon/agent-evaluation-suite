@@ -63,6 +63,31 @@ even if a role fails. Unconfirmed role cleanup blocks a completed receipt.
 The fake runner exercises ordinary local file I/O. It cannot verify effective
 guest permissions or actual guest teardown.
 
+## Private Tart positive control
+
+`_run_owned_positive` requires an operator-verified local provision receipt,
+preboot match, active workspace lease, full revision and fresh attempt ID.
+The operator must bind those inputs to the reviewed code and the exclusive
+workspace before a run. The adapter neither downloads an image nor discovers
+a launcher. The public Tart and Harbor entry points stay closed.
+
+The host creates two private directories inside the owned workspace. Each
+fresh guest gets one named Tart share. The source writes three fixed files
+to `export`. After source teardown, the host checks the file identities and
+bytes, then copies them into the separate `import` directory. The destination
+gets `import` with Tart's `:ro` option. Both guest operations keep their
+baseline in memory, apply the explicit deletion and compare the complete
+payloads. Tracking status comes from the fixed fixture contract.
+
+Each guest reports four fixed inventory lines bound to its role, revision,
+attempt and clone name. The controller compares these independent reports
+with both host reads. Only verified teardown and removal of the two owned
+directories allow it to clear the operation marker and return a receipt.
+An unresolved operation requires operator reconciliation before reuse.
+
+The unit tests use simulated processes and ordinary synthetic files. They
+cannot establish that a guest mounted a share or enforced read-only access.
+
 ## How to read a result
 
 The test supplies a full source inventory separately from the captured changes.

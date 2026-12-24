@@ -22,6 +22,7 @@ import sys
 import time
 
 from .native_swift import _TRIAL_NAME, FixtureState, StageError
+from .candidate_operations import _NAMES, _Placement, _Role
 from .tart import _ChannelWitness, clone_arguments, launch_arguments, owned_arguments
 from .tart_admission import PrebootMatch, VerifiedNativeInputs, _reserved_workspace
 
@@ -373,7 +374,10 @@ class _OwnedHostObservation:
 
 
 class _OwnedTartOps(_OwnedHostObservation):
-    """An opt-in owned host adapter. No shipped entry point constructs it."""
+    """An opt-in host adapter bound to a verified local provision receipt."""
+
+    _positive: _Placement | None = None
+    _positive_started = False
 
     def __init__(self, preboot, receipt, *, state=None, spawn=subprocess.Popen, clone_file=_force_clone_file):
         super().__init__(preboot, receipt)
@@ -619,11 +623,35 @@ class _OwnedTartOps(_OwnedHostObservation):
         except OSError:
             return False
 
+    def _check_placement(self):
+        self._positive.check(self._state, self._target.name)
+        with _directory(self._p.workspace / self._positive.directory) as folder:
+            info = os.fstat(folder)
+            if (
+                _id(info) != self._positive.directory_id
+                or not _owned(info, self._p.owner_uid) or stat.S_IMODE(info.st_mode) != 0o700
+            ):
+                raise StageError("native_preflight")
+            # Before launch and before the single fixture operation, the
+            # export must be empty and the import must still match host readback.
+            names = _NAMES if self._positive.role is _Role.DESTINATION else ()
+            if set(os.listdir(folder)) != set(names):
+                raise StageError("native_preflight")
+            for name, expected in zip(names, self._positive.import_stamps, strict=True):
+                with _file(folder, name, self._p.owner_uid) as (fd, actual):
+                    if actual != expected or not _stable(folder, name, fd, actual):
+                        raise StageError("native_preflight")
+
     def launch(self, argv, env, *, pass_fds):
         args = self._check_command(argv)
+        if not self._target_matches() or self._child is not None or len(pass_fds) != 1:
+            raise StageError("transport")
+        expected = launch_arguments(self._target.name, pass_fds[0])
+        if self._positive is not None:
+            self._check_placement()
+            expected = (*expected[:-1], self._positive.share(self._p.workspace), self._target.name)
         if (
-            not self._target_matches() or self._child is not None or len(pass_fds) != 1
-            or args != launch_arguments(self._target.name, pass_fds[0])
+            args != expected
             or not self._anonymous_datagram(pass_fds[0])
             or any(self.present(self._target / name) for name in ("control.sock", *_INCOMPATIBLE_BASE_MARKERS))
         ):
@@ -676,7 +704,10 @@ class _OwnedTartOps(_OwnedHostObservation):
             self._active()
             if self.present(self._target):
                 raise StageError("cleanup", cleanup="unverified")
-            self._guard(False)
+            # Both positive roles share a single operation marker. Only their
+            # controller can clear it after both scratch directories are gone.
+            if self._positive is None:
+                self._guard(False)
             return result
         witness = self._witness
         if (
@@ -685,5 +716,13 @@ class _OwnedTartOps(_OwnedHostObservation):
             or self.identity(self._target / "control.sock", "socket", self._p.owner_uid) != witness.socket_identity
         ):
             raise StageError("transport")
-        owned_arguments(self._state, witness.lease, args)
+        if self._positive is None:
+            owned_arguments(self._state, witness.lease, args)
+        else:
+            self._check_placement()
+            self._positive.authorize(self._state, witness.lease, args)
+            if args == self._positive.operation:
+                if self._positive_started:
+                    raise StageError("transport")
+                self._positive_started = True
         return self._capture(argv, env, timeout, limit)
