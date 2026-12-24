@@ -303,7 +303,8 @@ def _run_owned_positive(
     """Run one fixed positive control using externally verified operator inputs.
 
     No simulated lease, callback, share argument or cleanup assertion can
-    authorize this path. A failed operation leaves the persistent marker set.
+    authorize this path. Once set, the persistent marker stays set until the
+    synced cleanup commit. Later marker-finalization failures withhold a result.
     """
     if (
         type(preboot) is not PrebootMatch or type(provision) is not _ProvisionedFiles
@@ -390,24 +391,32 @@ def _run_owned_positive_with_receipt(
             staging.remove()
             receipt_state.snapshot["scratch"]["import"]["state"] = "removed_verified"
             receipt_state.snapshot["stage"] = "cleanup_verified"
-            receipt_state.write()
+            try:
+                receipt_state.write()
+            except OSError as exc:
+                raise StageError("cleanup", cleanup="unverified") from exc
             try:
                 owner._guard(False)
-            except OSError as exc:
-                # Truncation may have succeeded before the sync failed. Restore
-                # the reconciliation hold while we still own the same lock.
-                owner._guard(True)
-                raise StageError("cleanup", cleanup="unverified") from exc
-            except BaseException:
-                # A catchable interruption after truncation still needs a hold.
+            except OSError as finalization_error:
+                # Cleanup is committed. Restore the hold when possible, but a
+                # failed marker transition still withholds the transfer result.
                 try:
                     owner._guard(True)
-                except BaseException as restore_error:
-                    raise StageError("cleanup", cleanup="unverified") from restore_error
+                except BaseException:
+                    raise StageError("cleanup", cleanup="unverified") from finalization_error
+                raise StageError("cleanup", cleanup="unverified") from finalization_error
+            except BaseException as finalization_error:
+                try:
+                    owner._guard(True)
+                except BaseException:
+                    raise StageError("cleanup", cleanup="unverified") from finalization_error
                 raise
-        except (OSError, ValueError, StageError) as exc:
-            stage = exc.stage if isinstance(exc, StageError) else "capture"
-            raise StageError(stage, cleanup="unverified") from exc
+        except StageError as exc:
+            if exc.cleanup == "unverified":
+                raise
+            raise StageError(exc.stage, cleanup="unverified") from exc
+        except (OSError, ValueError) as exc:
+            raise StageError("capture", cleanup="unverified") from exc
         return NativeTransferReceipt(revision, identity, source, destination, receipt, result)
 
 

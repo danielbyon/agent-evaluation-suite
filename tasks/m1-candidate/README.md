@@ -81,9 +81,17 @@ payloads. Tracking status comes from the fixed fixture contract.
 
 Each guest reports four fixed inventory lines bound to its role, revision,
 attempt and clone name. The controller compares these independent reports
-with both host reads. Only verified teardown and removal of the two owned
-directories allow it to clear the operation marker and return a receipt.
-An unresolved operation requires operator reconciliation before reuse.
+with both host reads. The synced `cleanup_verified` receipt is the commit
+point after both guest deletions, verified base and inventory, and removal of
+both owned directories. Before that point, a failure after the marker is set
+leaves it held and requires operator reconciliation. After the commit point,
+marker finalization errors withhold the transfer result and
+report cleanup as unverified. The controller attempts to restore the one-byte
+hold. If restoration succeeds after a catchable interruption, the interruption
+propagates. If restoration fails, the cleanup error retains the original
+finalization error as its cause. A nonempty marker blocks reuse. An empty
+marker can admit a later attempt because cleanup was already verified at the
+commit point. No recovery action is inferred from the receipt.
 
 Before an owned positive control starts, the host creates one private attempt
 receipt in the task worktree. It records the attempt, revision, contract,
@@ -91,11 +99,13 @@ workspace and base identities. It records each scratch and guest acquisition
 intent before acquisition, then adds verified identities and lifecycle
 outcomes only after the controller observes them. Updates use a bounded
 private file, atomic replacement and synchronization. A failed update stops
-further acquisition. Once the operation marker is set, later failures leave it
-held. Pending outcomes stay unknown. The receipt reaches `cleanup_verified`
+further acquisition. Before the cleanup commit point, failures after the
+operation marker is set leave it held. Pending outcomes stay unknown. The
+receipt reaches `cleanup_verified`
 before the controller attempts to clear the one-byte operation marker. It
-records no marker-clear state. The one-byte marker shows whether the workspace
-remains held. The receipt supports operator reconciliation and
+records no marker-clear state. After lock acquisition, any nonempty marker
+blocks admission. An empty marker can admit another attempt after the cleanup
+commit point described above. The receipt supports operator reconciliation and
 grants no authority to adopt or delete resources, retry, reuse the workspace
 or clear the marker. An abrupt interruption between acquisition and its
 identity update can leave ownership unknown. Unit tests exercise these record

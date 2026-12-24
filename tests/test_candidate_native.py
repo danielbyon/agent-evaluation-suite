@@ -58,6 +58,29 @@ class _FixtureHost(_OwnedTartOps):
         super().__init__(preboot, receipt, state=state, spawn=self.spawn,
                          clone_file=fixtures._synthetic_clone_file)
 
+    def _guard(self, active):
+        """Simulate marker failures against the fixture-owned operation file."""
+        self._state.guard_calls.append(active)
+        fault = self._state.marker_fault
+        if fault is None:
+            return super()._guard(active)
+        if not active:
+            self._state.marker_fault_seen = True
+            if fault == "clear_truncate":
+                raise OSError("synthetic marker truncate failure")
+            if fault == "clear_interrupt":
+                os.ftruncate(self._lock, 0)
+                raise KeyboardInterrupt("synthetic marker clear interruption")
+            if fault in ("restore_write", "restore_sync", "clear_sync"):
+                os.ftruncate(self._lock, 0)
+                raise OSError("synthetic marker clear sync failure")
+        elif self._state.marker_fault_seen and fault == "restore_write":
+            raise OSError("synthetic marker restore write failure")
+        elif self._state.marker_fault_seen and fault == "restore_sync":
+            os.pwrite(self._lock, b"1", 0)
+            raise OSError("synthetic marker restore sync failure")
+        return super()._guard(active)
+
     def identity(self, path, kind, uid):
         if kind == "socket" and self._child is not None:
             return (3, 4)
@@ -132,6 +155,9 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.state.missing_stable = None
         self.state.incomplete = False
         self.state.unexpected_source = False
+        self.state.marker_fault = None
+        self.state.marker_fault_seen = False
+        self.state.guard_calls = []
         self.state.payload_modes = []
         self.state.placeholder_mode = None
         self.evidence_root = self.workspace / "attempt-evidence"
@@ -321,33 +347,97 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(list(self.base.parent.iterdir()), [self.base])
         self.state.require(self.admission.local.lease)
 
-    def test_interrupted_final_marker_sync_restores_hold_and_propagates(self):
-        sync = os.fsync
-        marker = self.marker
-        interruption = KeyboardInterrupt("synthetic marker sync interruption")
-
-        def sync_fixture(fd):
-            info = os.fstat(fd)
-            if info.st_size == 0 and marker.exists() and os.path.samestat(info, marker.stat()):
-                raise interruption
-            sync(fd)
-
-        with patch("aes_m1.tart_host.os.fsync", side_effect=sync_fixture):
-            with self.assertRaises(KeyboardInterrupt) as failed:
-                self.transfer()
-        self.assertIs(failed.exception, interruption)
+    def test_marker_truncate_failure_withholds_result_and_keeps_hold(self):
+        self.state.marker_fault = "clear_truncate"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
         self.assertEqual(self.marker.read_bytes(), b"1")
         self.assertFalse(self.export.exists())
         self.assertFalse(self.staging.exists())
         self.assertEqual(len(self.state.launches), 2)
-        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
-        self.assertEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
-        evidence.unlink()
         with self.assertRaises(StageError) as held:
-            self.transfer()
+            with _FixtureHost(self.admission, self.receipt, state=self.state):
+                self.fail("nonempty marker admitted a new operation")
         self.assertEqual(held.exception.stage, "native_preflight")
         self.assertEqual(held.exception.cleanup, "unverified")
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        self.assertEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
+
+    def test_marker_clear_sync_failure_restores_hold_and_withholds_result(self):
+        self.state.marker_fault = "clear_sync"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
         self.assertEqual(len(self.state.launches), 2)
+        with self.assertRaises(StageError) as held:
+            with _FixtureHost(self.admission, self.receipt, state=self.state):
+                self.fail("nonempty marker admitted a new operation")
+        self.assertEqual(held.exception.stage, "native_preflight")
+
+    def test_marker_clear_interruption_restores_hold_and_propagates(self):
+        self.state.marker_fault = "clear_interrupt"
+        with self.assertRaises(KeyboardInterrupt) as interrupted:
+            self.transfer()
+        self.assertEqual(str(interrupted.exception), "synthetic marker clear interruption")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        self.assertEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
+
+    def test_marker_restore_write_failure_after_commit_allows_admission(self):
+        self.state.marker_fault = "restore_write"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertIsInstance(failed.exception.__cause__, OSError)
+        self.assertEqual(str(failed.exception.__cause__), "synthetic marker clear sync failure")
+        self.assertEqual(self.marker.read_bytes(), b"")
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
+        self.assertEqual(len(self.state.launches), 2)
+        owner = _FixtureHost(self.admission, self.receipt, state=self.state)
+        with owner:
+            self.assertIsNotNone(owner._lock)
+
+    def test_marker_restore_sync_failure_withholds_result(self):
+        self.state.marker_fault = "restore_sync"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertIsInstance(failed.exception.__cause__, OSError)
+        self.assertEqual(str(failed.exception.__cause__), "synthetic marker clear sync failure")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
+        self.assertEqual(len(self.state.launches), 2)
+
+    def test_cleanup_receipt_sync_failure_keeps_marker_before_commit(self):
+        original_write = _AttemptReceipt.write
+
+        def fail_cleanup_commit(receipt):
+            if receipt.snapshot["stage"] == "cleanup_verified":
+                raise OSError("synthetic cleanup receipt sync failure")
+            original_write(receipt)
+
+        with patch("aes_m1.candidate_native._AttemptReceipt.write", fail_cleanup_commit):
+            with self.assertRaises(StageError) as failed:
+                self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
+        self.assertEqual(len(self.state.launches), 2)
+        self.assertNotIn(False, self.state.guard_calls)
 
     def test_unconfirmed_source_deletion_retains_marker_and_scratch(self):
         self.state.fail_delete = "export"
@@ -368,6 +458,8 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(len(self.state.launches), 2)
         self.assertTrue(self.export.is_dir())
         self.assertTrue(self.staging.is_dir())
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        self.assertNotEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
 
     def test_source_inventory_disagreement_prevents_import(self):
         self.state.missing_stable = "export"
@@ -444,29 +536,3 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(len(self.state.launches), 2)
         self.assertTrue(self.export.is_dir())
         self.assertTrue(self.staging.is_dir())
-
-    def test_failed_final_marker_sync_keeps_workspace_on_hold(self):
-        sync = os.fsync
-        marker = self.marker
-
-        def sync_fixture(fd):
-            info = os.fstat(fd)
-            if info.st_size == 0 and marker.exists() and os.path.samestat(info, marker.stat()):
-                raise OSError("synthetic final sync failure")
-            sync(fd)
-
-        with patch("aes_m1.tart_host.os.fsync", side_effect=sync_fixture):
-            with self.assertRaises(StageError) as failed:
-                self.transfer()
-        self.assertEqual(failed.exception.stage, "cleanup")
-        self.assertEqual(failed.exception.cleanup, "unverified")
-        self.assertEqual(self.marker.read_bytes(), b"1")
-        self.assertEqual(len(self.state.launches), 2)
-        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
-        self.assertEqual(json.loads(evidence.read_text())["stage"], "cleanup_verified")
-        evidence.unlink()
-        with self.assertRaises(StageError) as held:
-            self.transfer()
-        self.assertEqual(held.exception.stage, "native_preflight")
-        self.assertEqual(held.exception.cleanup, "unverified")
-        self.assertEqual(len(self.state.launches), 2)
