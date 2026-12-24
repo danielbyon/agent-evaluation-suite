@@ -561,12 +561,158 @@ class LocalObservationTests(LocalObservationFixture):
             ops.allocate_exact((str(self.binary), "clone", self.base.name, target.name),
                                env, target=target, timeout=10, limit=32)
             with patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=OSError):
-                with self.assertRaises((StageError, subprocess.TimeoutExpired)):
+                with self.assertRaises(OSError) as primary:
                     ops.run((str(self.binary), "delete", target.name), env, timeout=10, limit=32)
+                self.assertTrue(any("TimeoutExpired" in note for note in primary.exception.__notes__))
         self.assertEqual(child.kill.call_count, 1)
         with self.assertRaises(StageError):
             with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
                 pass
+
+    def test_capture_reap_failure_preserves_keyboard_interrupt_and_workspace_hold(self):
+        from unittest.mock import Mock, patch
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        child = Mock()
+        child.stdout = Mock()
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child))
+        interruption = KeyboardInterrupt("synthetic capture interruption")
+        reap_failure = OSError("synthetic reap failure")
+        env = _fixture_env(self.workspace)
+        command = (str(self.binary), "list", "--source", "local", "--quiet")
+
+        with ops:
+            ops._guard(True)
+            with (
+                patch.object(ops, "_reap", side_effect=reap_failure),
+                patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=interruption),
+            ):
+                with self.assertRaises(KeyboardInterrupt) as propagated:
+                    ops.run(command, env, timeout=1, limit=32)
+
+            self.assertIs(propagated.exception, interruption)
+            self.assertTrue(any("OSError" in note for note in interruption.__notes__))
+            self.assertTrue(ops._tainted)
+            self.assertIs(ops._inflight, child)
+            self.assertEqual(os.pread(ops._lock, 1, 0), b"1")
+
+        self.assertEqual((self.workspace / ".aes-m1-operation.lock").read_bytes(), b"1")
+        with self.assertRaises(StageError) as held:
+            with _OwnedTartOps(self.preboot, self.receipt, spawn=Mock()):
+                pass
+        self.assertEqual(held.exception.cleanup, "unverified")
+
+    def test_capture_reap_failure_preserves_primary_stage_error(self):
+        import subprocess
+        from unittest.mock import Mock, patch
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        child = Mock()
+        child.stdout = Mock()
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child))
+        primary = StageError("capture", outcome="synthetic-outcome")
+        env = _fixture_env(self.workspace)
+        command = (str(self.binary), "list", "--source", "local", "--quiet")
+
+        with ops:
+            with (
+                patch.object(ops, "_reap", side_effect=subprocess.SubprocessError("synthetic reap failure")),
+                patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary),
+            ):
+                with self.assertRaises(StageError) as propagated:
+                    ops.run(command, env, timeout=1, limit=32)
+
+        self.assertIs(propagated.exception, primary)
+        self.assertEqual(propagated.exception.stage, "capture")
+        self.assertEqual(propagated.exception.cleanup, "unverified")
+        self.assertEqual(propagated.exception.outcome, "synthetic-outcome")
+        self.assertTrue(any("SubprocessError" in note for note in primary.__notes__))
+        self.assertTrue(ops._tainted)
+        self.assertIs(ops._inflight, child)
+
+    def test_capture_without_primary_keeps_transport_cleanup_classification(self):
+        from unittest.mock import MagicMock, Mock, patch
+        from aes_m1.native_swift import StageError
+        from aes_m1.tart_host import _OwnedTartOps
+
+        selector = MagicMock()
+        selector.__enter__.return_value = selector
+        selector.__exit__.return_value = False
+        selector.select.return_value = [object()]
+        child = Mock()
+        child.stdout = Mock()
+        child.stdout.fileno.return_value = -123
+        child.poll.return_value = 0
+        child.wait.return_value = 0
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child))
+        reap_failure = OSError("synthetic reap failure")
+        env = _fixture_env(self.workspace)
+        command = (str(self.binary), "list", "--source", "local", "--quiet")
+        real_read = os.read
+
+        def read_child_output(fd, size):
+            if fd == -123:
+                return b""
+            return real_read(fd, size)
+
+        with ops:
+            ops._guard(True)
+            with (
+                patch.object(ops, "_reap", side_effect=reap_failure),
+                patch("aes_m1.tart_host.selectors.DefaultSelector", return_value=selector),
+                patch("aes_m1.tart_host.os.read", side_effect=read_child_output),
+                patch("aes_m1.tart_host.time.monotonic", return_value=10.0),
+            ):
+                with self.assertRaises(StageError) as failed:
+                    ops.run(command, env, timeout=1, limit=32)
+
+            self.assertEqual(failed.exception.stage, "transport")
+            self.assertEqual(failed.exception.cleanup, "unverified")
+            self.assertIs(failed.exception.__cause__, reap_failure)
+            self.assertTrue(ops._tainted)
+            self.assertIs(ops._inflight, child)
+            self.assertEqual(os.pread(ops._lock, 1, 0), b"1")
+
+        self.assertEqual((self.workspace / ".aes-m1-operation.lock").read_bytes(), b"1")
+
+    def test_capture_success_reaps_child_and_clears_unresolved_handle(self):
+        from unittest.mock import MagicMock, Mock, patch
+        from aes_m1.tart_host import _OwnedTartOps
+
+        selector = MagicMock()
+        selector.__enter__.return_value = selector
+        selector.__exit__.return_value = False
+        selector.select.return_value = [object()]
+        child = Mock()
+        child.stdout = Mock()
+        child.stdout.fileno.return_value = -123
+        child.poll.return_value = 0
+        child.wait.return_value = 0
+        ops = _OwnedTartOps(self.preboot, self.receipt, spawn=Mock(return_value=child))
+        env = _fixture_env(self.workspace)
+        command = (str(self.binary), "list", "--source", "local", "--quiet")
+        real_read = os.read
+
+        def read_child_output(fd, size):
+            if fd == -123:
+                return b""
+            return real_read(fd, size)
+
+        with ops:
+            with (
+                patch("aes_m1.tart_host.selectors.DefaultSelector", return_value=selector),
+                patch("aes_m1.tart_host.os.read", side_effect=read_child_output),
+                patch("aes_m1.tart_host.time.monotonic", return_value=10.0),
+            ):
+                result = ops.run(command, env, timeout=1, limit=32)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(ops._tainted)
+        self.assertIsNone(ops._inflight)
+        child.poll.assert_called_once_with()
 
     def test_workspace_stays_marked_until_exact_clone_deletion_and_absence(self):
         import subprocess

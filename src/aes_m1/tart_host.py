@@ -539,34 +539,45 @@ class _OwnedTartOps(_OwnedHostObservation):
             self._tainted = True
             raise
         self._inflight = child
+        primary = None
         try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout, selectors.EVENT_READ)
-                output = bytearray()
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise subprocess.TimeoutExpired(argv, timeout)
-                    data = os.read(child.stdout.fileno(), min(limit + 1 - len(output), 4096))
-                    if not data:
-                        break
-                    output.extend(data)
-                    if len(output) > limit:
-                        raise StageError("transport")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, timeout)
-            return subprocess.CompletedProcess(argv, child.wait(timeout=remaining), output.decode("ascii"), "")
-        except UnicodeError as exc:
-            raise StageError("transport") from exc
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    output = bytearray()
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        data = os.read(child.stdout.fileno(), min(limit + 1 - len(output), 4096))
+                        if not data:
+                            break
+                        output.extend(data)
+                        if len(output) > limit:
+                            raise StageError("transport")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return subprocess.CompletedProcess(argv, child.wait(timeout=remaining), output.decode("ascii"), "")
+            except UnicodeError as exc:
+                raise StageError("transport") from exc
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             try:
                 self._reap(child)
             except (OSError, subprocess.SubprocessError) as exc:
-                # Retain the exact unresolved handle, do not loop or retry by
-                # name, and do not clear the marker when context management ends.
+                # Keep the child and workspace hold when reap fails. A capture
+                # exception stays primary; its note records the reap failure.
                 self._tainted = True
-                raise StageError("transport", cleanup="unverified") from exc
+                if primary is None:
+                    raise StageError("transport", cleanup="unverified") from exc
+                if isinstance(primary, StageError):
+                    primary.cleanup = "unverified"
+                primary.add_note(
+                    f"Tart child reap failed ({type(exc).__name__}); cleanup remains unverified."
+                )
             else:
                 self._inflight = None
             finally:
