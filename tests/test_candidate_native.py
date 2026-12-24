@@ -1,0 +1,239 @@
+"""Exercise the owned controller with tiny ordinary files and inert Tart doubles."""
+
+import os
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+from aes_m1.candidate import Disposition
+from aes_m1.candidate_native import _run_owned_positive
+from aes_m1.native_swift import FixtureState, StageError, _IDENTITY, _METADATA
+from aes_m1.tart import launch_arguments
+from aes_m1.tart_admission import PrebootMatch, StagedBaseMatch
+from aes_m1.tart_host import _OwnedTartOps
+
+import test_tart_host as fixtures
+
+
+_PAYLOAD = {
+    "Added.swift": b"let added = true\n",
+    "Existing.swift": b"let value = 2\n",
+    "Extra.swift": b"let extra = 3\n",
+}
+_REVISION = "3" * 64
+_ATTEMPT = "6" * 32
+
+
+class _FakePeer:
+    def __enter__(self):
+        return self
+
+    def start(self, name, spawn):
+        return spawn(launch_arguments(name, 7), 7)
+
+    def healthy(self):
+        return True
+
+    def __exit__(self, *args):
+        pass
+
+
+class _FakeProcess:
+    returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, signal):
+        self.returncode = 0
+
+    def wait(self, timeout):
+        return self.returncode
+
+
+class _FixtureHost(_OwnedTartOps):
+    """All process, channel and clone operations stay in the unit fixture."""
+
+    def __init__(self, preboot, receipt, *, state):
+        super().__init__(preboot, receipt, state=state, spawn=self.spawn,
+                         clone_file=fixtures._synthetic_clone_file)
+
+    def identity(self, path, kind, uid):
+        if kind == "socket" and self._child is not None:
+            return (3, 4)
+        return super().identity(path, kind, uid)
+
+    @staticmethod
+    def _anonymous_datagram(fd):
+        return fd == 7
+
+    def spawn(self, argv, **kwargs):
+        self._state.launches.append(argv[1:])
+        return _FakeProcess()
+
+    def _capture(self, argv, env, timeout, limit):
+        args = argv[1:]
+        if args == ("list", "--source", "local", "--quiet"):
+            output = "\n".join(p.name for p in self._base.parent.iterdir()) + "\n"
+        elif args == ("delete", self._target.name):
+            if self._state.fail_delete == self._positive.role.value:
+                return CompletedProcess(argv, 1, "", "")
+            for name in ("config.json", "disk.img", "nvram.bin"):
+                (self._target / name).unlink()
+            self._target.rmdir()
+            output = ""
+        elif args[4] == _IDENTITY:
+            output = "Darwin\narm64\n501\n"
+        elif args[4] == _METADATA:
+            output = "26.6.2\n25G83\nXcode 27.2\n17A1\n27.2\nApple Swift version 6.4.2\n"
+        else:
+            _, name, _, _, script, role, attempt, revision, bound_name = args
+            self._state.operations.append((name, script, role, attempt, revision, bound_name))
+            directory = self._p.workspace / f"aes-{_ATTEMPT}-{role}"
+            if role == "export":
+                assert not list(directory.iterdir())
+                for filename, data in _PAYLOAD.items():
+                    with (directory / filename).open("xb") as file:
+                        file.write(data)
+            elif role == "import":
+                assert not (self._base.parent / self._state.operations[0][0]).exists()
+                assert {p.name: p.read_bytes() for p in directory.iterdir()} == _PAYLOAD
+            else:
+                raise AssertionError(role)
+            output = f"AES-M1 {role} {attempt} {revision} {name}\n"
+            for filename in _PAYLOAD:
+                output += (directory / filename).read_text()
+            output += "let stable = true\n"
+            if role == "import" and self._state.incomplete:
+                output = ""
+            if role == self._state.missing_stable:
+                output = output.replace("let stable = true", "let stable = false")
+        return CompletedProcess(argv, 0, output, "")
+
+
+class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
+    def setUp(self):
+        super().setUp()
+        self.state = FixtureState()
+        self.state.launches = []
+        self.state.operations = []
+        self.state.fail_delete = None
+        self.state.missing_stable = None
+        self.state.incomplete = False
+        lease = self.state.allocate("aes-m1-trial-" + "a" * 32)
+        self.admission = PrebootMatch(
+            StagedBaseMatch(lease, self.workspace, self.base.name),
+            self.binary, self.launcher_digest, self.uid, self.preboot.directory_identity,
+            self.preboot.base_directory_identity, self.digest,
+        )
+        self.marker = self.workspace / ".aes-m1-operation.lock"
+        self.export = self.workspace / f"aes-{_ATTEMPT}-export"
+        self.staging = self.workspace / f"aes-{_ATTEMPT}-import"
+
+    def transfer(self):
+        with (
+            patch("aes_m1.candidate_native._OwnedTartOps", _FixtureHost),
+            patch("aes_m1.tart._DiscardPeer", _FakePeer),
+        ):
+            return _run_owned_positive(
+                self.admission, self.receipt, self.state, _REVISION, _ATTEMPT,
+            )
+
+    def test_two_scoped_roles_and_verified_teardown(self):
+        result = self.transfer()
+        self.assertIs(result.disposition, Disposition.ELIGIBLE)
+        self.assertEqual(result.revision, _REVISION)
+        self.assertEqual(result.identity.attempt, _ATTEMPT)
+        self.assertEqual(result.source.files, result.destination.files)
+        self.assertEqual(result.staging.exported, result.staging.imported)
+        source, destination = self.state.operations
+        self.assertNotEqual(source[0], destination[0])
+        self.assertIn("cd '/Volumes/My Shared Files/export'", source[1])
+        self.assertIn("cd '/Volumes/My Shared Files/import'", destination[1])
+        self.assertNotIn(" > ", destination[1])
+        self.assertEqual(source[2:], ("export", _ATTEMPT, _REVISION, source[0]))
+        self.assertEqual(destination[2:], ("import", _ATTEMPT, _REVISION, destination[0]))
+        self.assertEqual(len(self.state.launches), 2)
+        for observed, role, option in zip(
+            self.state.launches, (result.source, result.destination),
+            (f"--dir=export:{self.export}", f"--dir=import:{self.staging}:ro"), strict=True,
+        ):
+            lease = role.placement.lease
+            default = launch_arguments(lease.name, 7)
+            self.assertEqual(observed, (*default[:-1], option, lease.name))
+            with self.assertRaises(StageError):
+                self.state.require(lease)
+        self.assertFalse(self.export.exists())
+        self.assertFalse(self.staging.exists())
+        self.assertEqual(self.marker.read_bytes(), b"")
+        self.assertEqual(list(self.base.parent.iterdir()), [self.base])
+        self.state.require(self.admission.local.lease)
+
+    def test_unconfirmed_source_deletion_retains_marker_and_scratch(self):
+        self.state.fail_delete = "export"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(len(self.state.launches), 1)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertEqual({p.name for p in self.export.iterdir()}, set(_PAYLOAD))
+        self.assertFalse(list(self.staging.iterdir()))
+
+    def test_unconfirmed_destination_deletion_retains_custody(self):
+        self.state.fail_delete = "import"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertEqual(len(self.state.launches), 2)
+        self.assertTrue(self.export.is_dir())
+        self.assertTrue(self.staging.is_dir())
+
+    def test_source_inventory_disagreement_prevents_import(self):
+        self.state.missing_stable = "export"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "capture")
+        self.assertEqual(len(self.state.launches), 1)
+        self.assertFalse(list(self.staging.iterdir()))
+
+    def test_independent_destination_disagreement_withholds_receipt(self):
+        self.state.missing_stable = "import"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "receipt")
+        self.assertEqual(len(self.state.launches), 2)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+
+    def test_missing_destination_confirmation_never_completes(self):
+        self.state.incomplete = True
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "receipt")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(len(self.state.launches), 2)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertTrue(self.export.is_dir())
+        self.assertTrue(self.staging.is_dir())
+
+    def test_failed_final_marker_sync_keeps_workspace_on_hold(self):
+        sync = os.fsync
+        marker = self.marker
+
+        def sync_fixture(fd):
+            info = os.fstat(fd)
+            if info.st_size == 0 and marker.exists() and os.path.samestat(info, marker.stat()):
+                raise OSError("synthetic final sync failure")
+            sync(fd)
+
+        with patch("aes_m1.tart_host.os.fsync", side_effect=sync_fixture):
+            with self.assertRaises(StageError) as failed:
+                self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertEqual(len(self.state.launches), 2)
+        with self.assertRaises(StageError) as held:
+            self.transfer()
+        self.assertEqual(held.exception.stage, "native_preflight")
+        self.assertEqual(held.exception.cleanup, "unverified")
+        self.assertEqual(len(self.state.launches), 2)
