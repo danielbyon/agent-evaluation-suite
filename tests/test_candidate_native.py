@@ -189,6 +189,95 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         finally:
             receipt.close()
 
+    def test_duplicate_initial_publication_cannot_replace_existing_receipt(self):
+        first = _AttemptReceipt(
+            self.evidence_root, _REVISION, CaptureIdentity(_ATTEMPT), (3, 4),
+        )
+        real_stat = os.stat
+        missed = False
+        path = self.evidence_root / first.name
+        try:
+            first.snapshot["stage"] = "held"
+            first.write()
+            original = path.read_bytes()
+
+            def miss_once(name, *args, **kwargs):
+                nonlocal missed
+                if name == first.name and not missed:
+                    missed = True
+                    raise FileNotFoundError(name)
+                return real_stat(name, *args, **kwargs)
+
+            with (
+                patch("aes_m1.candidate_native.os.stat", side_effect=miss_once),
+                self.assertRaises(StageError) as failed,
+            ):
+                _AttemptReceipt(
+                    self.evidence_root, _REVISION, CaptureIdentity(_ATTEMPT), (3, 4),
+                )
+            self.assertTrue(missed)
+            self.assertEqual(failed.exception.stage, "native_preflight")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(any(item.name.endswith(".tmp") for item in self.evidence_root.iterdir()))
+        finally:
+            first.close()
+
+    def test_initial_receipt_failure_survives_secondary_close_failure(self):
+        real_open = os.open
+        real_close = os.close
+        opened_fds = []
+        primary = OSError("synthetic receipt sync failure")
+        secondary = OSError("synthetic descriptor close failure")
+
+        def track_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            opened_fds.append(fd)
+            return fd
+
+        def close_then_fail(fd):
+            real_close(fd)
+            raise secondary
+
+        with (
+            patch("aes_m1.candidate_native.os.open", side_effect=track_open),
+            patch("aes_m1.candidate_native.os.fsync", side_effect=primary),
+            patch("aes_m1.candidate_native.os.close", side_effect=close_then_fail),
+            self.assertRaises(OSError) as failed,
+        ):
+            _AttemptReceipt(
+                self.evidence_root, _REVISION, CaptureIdentity(_ATTEMPT), (3, 4),
+            )
+        self.assertIs(failed.exception, primary)
+        self.assertEqual(len(opened_fds), 2)
+        for fd in opened_fds:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        self.assertFalse(any(item.name.endswith(".tmp") for item in self.evidence_root.iterdir()))
+
+    def test_operation_failure_survives_secondary_receipt_close_failure(self):
+        primary = StageError("capture")
+        secondary = OSError("synthetic receipt close failure")
+        close_receipt = _AttemptReceipt.close
+
+        def fail_operation(*args, **kwargs):
+            raise primary
+
+        def close_then_fail(receipt):
+            close_receipt(receipt)
+            raise secondary
+
+        with (
+            patch("aes_m1.candidate_native._EVIDENCE_ROOT", self.evidence_root),
+            patch("aes_m1.candidate_native._run_owned_positive_with_receipt",
+                  side_effect=fail_operation),
+            patch("aes_m1.candidate_native._AttemptReceipt.close", side_effect=close_then_fail),
+            self.assertRaises(StageError) as failed,
+        ):
+            _run_owned_positive(
+                self.admission, self.receipt, self.state, _REVISION, _ATTEMPT,
+            )
+        self.assertIs(failed.exception, primary)
+
     def test_two_scoped_roles_and_verified_teardown(self):
         result = self.transfer()
         self.assertIs(result.disposition, Disposition.ELIGIBLE)

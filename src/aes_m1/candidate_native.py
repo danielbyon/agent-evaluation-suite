@@ -41,20 +41,23 @@ class _AttemptReceipt:
             "stage": "preflight",
         }
         self.directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        directory_info = os.fstat(self.directory)
-        if not stat.S_ISDIR(directory_info.st_mode) or not _owned(directory_info, os.getuid()):
-            os.close(self.directory)
-            raise StageError("native_preflight", cleanup="not_attempted")
-        self.directory_id = _id(directory_info)
-        self.receipt_id = None
         try:
+            directory_info = os.fstat(self.directory)
+            if not stat.S_ISDIR(directory_info.st_mode) or not _owned(directory_info, os.getuid()):
+                raise StageError("native_preflight", cleanup="not_attempted")
+            self.directory_id = _id(directory_info)
+            self.receipt_id = None
             self.write()
         except BaseException:
-            os.close(self.directory)
+            try:
+                os.close(self.directory)
+            except BaseException:
+                # Preserve the failure that prevented receipt initialization.
+                pass
             raise
 
     def write(self) -> None:
-        """Atomically replace one private bounded snapshot and sync its directory."""
+        """Create the first snapshot without replacement; atomically sync later updates."""
         if _id(os.fstat(self.directory)) != self.directory_id:
             raise StageError("cleanup", cleanup="unverified")
         data = json.dumps(self.snapshot, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -93,7 +96,17 @@ class _AttemptReceipt:
                 raise StageError("cleanup", cleanup="unverified")
             os.close(fd)
             fd = -1
-            os.replace(temporary, self.name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
+            if self.receipt_id is None:
+                try:
+                    os.link(
+                        temporary, self.name, src_dir_fd=self.directory,
+                        dst_dir_fd=self.directory, follow_symlinks=False,
+                    )
+                except FileExistsError as exc:
+                    raise StageError("native_preflight", cleanup="unverified") from exc
+                os.unlink(temporary, dir_fd=self.directory)
+            else:
+                os.replace(temporary, self.name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
             self.receipt_id = _id(info)
             os.fsync(self.directory)
         except BaseException:
@@ -301,10 +314,18 @@ def _run_owned_positive(
         _EVIDENCE_ROOT, revision, identity, preboot.directory_identity,
     )
     try:
-        return _run_owned_positive_with_receipt(preboot, provision, state, revision, attempt,
-                                                identity, names, receipt)
-    finally:
-        receipt.close()
+        result = _run_owned_positive_with_receipt(
+            preboot, provision, state, revision, attempt, identity, names, receipt,
+        )
+    except BaseException:
+        try:
+            receipt.close()
+        except BaseException:
+            # Cleanup failure must not replace the operation's original failure.
+            pass
+        raise
+    receipt.close()
+    return result
 
 
 def _run_owned_positive_with_receipt(
