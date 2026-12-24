@@ -2,12 +2,13 @@
 
 import json
 import os
+from contextlib import ExitStack
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from aes_m1.candidate import CaptureIdentity, Disposition
 from aes_m1.candidate_native import _AttemptReceipt, _run_owned_positive
-from aes_m1.native_swift import FixtureState, StageError, _IDENTITY, _METADATA
+from aes_m1.native_swift import FixtureState, Guest, StageError, _IDENTITY, _METADATA
 from aes_m1.tart import launch_arguments
 from aes_m1.tart_admission import PrebootMatch, StagedBaseMatch
 from aes_m1.tart_host import _OwnedTartOps
@@ -480,6 +481,7 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         with patch("aes_m1.candidate_native._AttemptReceipt.write", fail_after_allocation):
             with self.assertRaises(StageError) as failed:
                 self.transfer()
+        self.assertEqual(failed.exception.stage, "capture")
         self.assertEqual(failed.exception.cleanup, "unverified")
         self.assertEqual(self.state.launches, [])
         self.assertEqual(self.state.operations, [])
@@ -536,3 +538,169 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(len(self.state.launches), 2)
         self.assertTrue(self.export.is_dir())
         self.assertTrue(self.staging.is_dir())
+
+    def test_destination_rejection_survives_guest_and_adapter_cleanup_failures(self):
+        self.state.incomplete = True
+        original_close = Guest.close
+        original_exit = _FixtureHost.__exit__
+
+        def fail_import_guest_close(guest):
+            allocated = guest._lease is not None
+            original_close(guest)
+            if allocated and guest._client._positive.role.value == "import":
+                raise StageError("cleanup", cleanup="unverified")
+
+        def fail_import_adapter_exit(host, *args):
+            result = original_exit(host, *args)
+            if host._positive is None or host._positive.role.value == "import":
+                raise StageError("cleanup", cleanup="unverified")
+            return result
+
+        with (
+            patch("aes_m1.candidate_native.Guest.close", fail_import_guest_close),
+            patch.object(_FixtureHost, "__exit__", fail_import_adapter_exit),
+            self.assertRaises(StageError) as failed,
+        ):
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "receipt")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(failed.exception.__cause__.stage, "cleanup")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+
+    def test_destination_rejection_survives_outer_stack_cleanup_failure(self):
+        self.state.incomplete = True
+
+        class FailingExitStack(ExitStack):
+            created = 0
+            outer_exit_failed = False
+
+            def __init__(self):
+                super().__init__()
+                type(self).created += 1
+                self.index = type(self).created
+
+            def __exit__(self, *args):
+                result = super().__exit__(*args)
+                if self.index == 1:
+                    type(self).outer_exit_failed = True
+                    raise StageError("cleanup", cleanup="unverified")
+                return result
+
+        with (
+            patch("aes_m1.candidate_native.ExitStack", FailingExitStack),
+            self.assertRaises(StageError) as failed,
+        ):
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "receipt")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertTrue(FailingExitStack.outer_exit_failed)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+
+    def test_destination_rejection_survives_interrupted_guest_cleanup(self):
+        self.state.incomplete = True
+        original_close = Guest.close
+        interruption = KeyboardInterrupt("synthetic guest cleanup interruption")
+
+        def interrupt_import_guest_close(guest):
+            allocated = guest._lease is not None
+            original_close(guest)
+            if allocated and guest._client._positive.role.value == "import":
+                raise interruption
+
+        with (
+            patch("aes_m1.candidate_native.Guest.close", interrupt_import_guest_close),
+            self.assertRaises(StageError) as failed,
+        ):
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "receipt")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertIs(failed.exception.__cause__, interruption)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+
+    def test_role_receipt_write_failure_survives_guest_and_adapter_cleanup_failures(self):
+        original_write = _AttemptReceipt.write
+        original_close = Guest.close
+        original_exit = _FixtureHost.__exit__
+
+        def fail_receipt_write(receipt):
+            if (
+                receipt.snapshot["guest"]["import"].get("state") == "operation_verified"
+            ):
+                raise OSError("synthetic role receipt write failure")
+            original_write(receipt)
+
+        def fail_import_guest_close(guest):
+            allocated = guest._lease is not None
+            original_close(guest)
+            if allocated and guest._client._positive.role.value == "import":
+                raise StageError("cleanup", cleanup="unverified")
+
+        def fail_import_adapter_exit(host, *args):
+            result = original_exit(host, *args)
+            if host._positive is not None and host._positive.role.value == "import":
+                raise StageError("cleanup", cleanup="unverified")
+            return result
+
+        with (
+            patch("aes_m1.candidate_native._AttemptReceipt.write", fail_receipt_write),
+            patch("aes_m1.candidate_native.Guest.close", fail_import_guest_close),
+            patch.object(_FixtureHost, "__exit__", fail_import_adapter_exit),
+            self.assertRaises(StageError) as failed,
+        ):
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "capture")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+
+    def test_allocation_callback_interruption_survives_guest_cleanup_failure(self):
+        original_write = _AttemptReceipt.write
+        original_close = Guest.close
+        interruption = KeyboardInterrupt("synthetic allocation callback interruption")
+
+        def interrupt_after_allocation(receipt):
+            if receipt.snapshot["guest"]["export"].get("state") == "allocated":
+                raise interruption
+            original_write(receipt)
+
+        def fail_guest_close(guest):
+            allocated = guest._lease is not None
+            original_close(guest)
+            if allocated and guest._client._positive.role.value == "export":
+                raise StageError("cleanup", cleanup="unverified")
+
+        with (
+            patch("aes_m1.candidate_native._AttemptReceipt.write", interrupt_after_allocation),
+            patch("aes_m1.candidate_native.Guest.close", fail_guest_close),
+            self.assertRaises(KeyboardInterrupt) as failed,
+        ):
+            self.transfer()
+        self.assertIs(failed.exception, interruption)
+        self.assertIsInstance(failed.exception.__cause__, StageError)
+        self.assertEqual(failed.exception.__cause__.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+
+    def test_allocation_receipt_io_failure_keeps_capture_stage_on_cleanup_failure(self):
+        original_write = _AttemptReceipt.write
+        original_close = Guest.close
+
+        def fail_after_allocation(receipt):
+            if receipt.snapshot["guest"]["export"].get("state") == "allocated":
+                raise OSError("synthetic allocation receipt write failure")
+            original_write(receipt)
+
+        def fail_guest_close(guest):
+            allocated = guest._lease is not None
+            original_close(guest)
+            if allocated and guest._client._positive.role.value == "export":
+                raise StageError("cleanup", cleanup="unverified")
+
+        with (
+            patch("aes_m1.candidate_native._AttemptReceipt.write", fail_after_allocation),
+            patch("aes_m1.candidate_native.Guest.close", fail_guest_close),
+            self.assertRaises(StageError) as failed,
+        ):
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "capture")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.state.launches, [])
+        self.assertEqual(self.marker.read_bytes(), b"1")

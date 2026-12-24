@@ -132,6 +132,28 @@ class _CompletedRole:
     files: tuple[File, ...]
 
 
+class _PreservingContext:
+    """Keep an operation failure primary when context cleanup also fails."""
+
+    def __init__(self, context):
+        self.context = context
+
+    def __enter__(self):
+        return self.context.__enter__()
+
+    def __exit__(self, error_type, primary, traceback):
+        try:
+            return self.context.__exit__(error_type, primary, traceback)
+        except BaseException as cleanup:
+            if primary is None:
+                raise
+            if isinstance(primary, StageError):
+                if primary.cleanup == "unverified":
+                    raise primary from cleanup
+                raise primary.with_unverified_cleanup() from cleanup
+            raise primary from cleanup
+
+
 @dataclass(frozen=True)
 class NativeTransferReceipt:
     revision: str
@@ -245,28 +267,45 @@ def _run_role(
     host = _OwnedTartOps(owner._p, owner._receipt, state=owner._state)
     # The duplicate holds the same advisory lock. The outer adapter owns
     # the marker until both independent clone lifecycles and staging finish.
-    with ExitStack() as stack:
-        host._lock = os.dup(owner._lock)
-        stack.push(host)
+    stack = ExitStack()
+    host._lock = os.dup(owner._lock)
+    stack.push(host)
+    try:
         client = _PositiveTart(owner, host, scratch, identity, revision)
         role = scratch.role.value
         receipt.snapshot["guest"][role] = {"state": "allocation_pending", "name": name}
         receipt.write()
 
+        guest: Guest | None = None
+
         def record_allocation(lease: FixtureLease) -> None:
-            placement = client._positive
-            allocated = client._owned_identity
-            if (
-                placement is None or placement.lease is not lease
-                or type(allocated) is not tuple or len(allocated) != 2
-                or any(type(value) is not int or value <= 0 for value in allocated)
-            ):
-                raise StageError("provisioning", cleanup="unverified")
-            receipt.snapshot["guest"][role] = {
-                "state": "allocated", "name": name,
-                "directory_id": list(allocated),
-            }
-            receipt.write()
+            try:
+                placement = client._positive
+                allocated = client._owned_identity
+                if (
+                    placement is None or placement.lease is not lease
+                    or type(allocated) is not tuple or len(allocated) != 2
+                    or any(type(value) is not int or value <= 0 for value in allocated)
+                ):
+                    raise StageError("provisioning", cleanup="unverified")
+                receipt.snapshot["guest"][role] = {
+                    "state": "allocated", "name": name,
+                    "directory_id": list(allocated),
+                }
+                receipt.write()
+            except BaseException as primary:
+                if guest is not None:
+                    try:
+                        guest.close()
+                    except BaseException as cleanup:
+                        if isinstance(primary, StageError):
+                            raise primary.with_unverified_cleanup() from cleanup
+                        if isinstance(primary, OSError):
+                            raise StageError("capture", cleanup="unverified") from primary
+                        raise primary from cleanup
+                if isinstance(primary, OSError):
+                    raise StageError("capture") from primary
+                raise
 
         guest = Guest(client, owner._p.local.base_name, name, on_allocated=record_allocation)
         try:
@@ -280,10 +319,18 @@ def _run_role(
             receipt.snapshot["guest"][role]["state"] = "operation_verified"
             receipt.write()
         except StageError as primary:
-            guest._close_after_failure(primary)
+            try:
+                guest._close_after_failure(primary)
+            except StageError:
+                raise
+            except BaseException as cleanup:
+                raise primary.with_unverified_cleanup() from cleanup
             raise
-        except BaseException:
-            guest.close()
+        except BaseException as primary:
+            try:
+                guest.close()
+            except BaseException as cleanup:
+                raise primary from cleanup
             raise
         else:
             guest.close()
@@ -292,8 +339,21 @@ def _run_role(
             raise StageError("cleanup", cleanup="unverified")
         receipt.snapshot["guest"][role]["state"] = "deleted_verified"
         receipt.write()
-    owner._state.release(placement.lease)
-    return _CompletedRole(placement, files)
+        completed = _CompletedRole(placement, files)
+    except BaseException as primary:
+        try:
+            stack.close()
+        except BaseException as cleanup:
+            if isinstance(primary, StageError):
+                if primary.cleanup == "unverified":
+                    raise primary from cleanup
+                raise primary.with_unverified_cleanup() from cleanup
+            raise primary from cleanup
+        raise
+    else:
+        stack.close()
+        owner._state.release(placement.lease)
+        return completed
 
 
 def _run_owned_positive(
@@ -342,7 +402,10 @@ def _run_owned_positive_with_receipt(
     revision: str, attempt: str, identity: CaptureIdentity, names: tuple[str, str],
     receipt_state: _AttemptReceipt,
 ) -> NativeTransferReceipt:
-    with _OwnedTartOps(preboot, provision, state=state) as owner, ExitStack() as stack:
+    with (
+        _PreservingContext(_OwnedTartOps(preboot, provision, state=state)) as owner,
+        _PreservingContext(ExitStack()) as stack,
+    ):
         client = _LocalTart(preboot, state, owner)
         inventory = Guest(client, preboot.local.base_name, names[0])
         if inventory._local_names("native_preflight") != {preboot.local.base_name}:
