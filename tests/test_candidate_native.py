@@ -94,6 +94,8 @@ class _FixtureHost(_OwnedTartOps):
                 for filename, data in _PAYLOAD.items():
                     with (directory / filename).open("xb") as file:
                         file.write(data)
+                if self._state.unexpected_source:
+                    (directory / "Report.txt").write_bytes(b"harmless test placeholder\n")
             elif role == "import":
                 assert not (self._base.parent / self._state.operations[0][0]).exists()
                 assert {p.name: p.read_bytes() for p in directory.iterdir()} == _PAYLOAD
@@ -119,6 +121,7 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.state.fail_delete = None
         self.state.missing_stable = None
         self.state.incomplete = False
+        self.state.unexpected_source = False
         lease = self.state.allocate("aes-m1-trial-" + "a" * 32)
         self.admission = PrebootMatch(
             StagedBaseMatch(lease, self.workspace, self.base.name),
@@ -195,6 +198,19 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertEqual(failed.exception.stage, "capture")
         self.assertEqual(len(self.state.launches), 1)
         self.assertFalse(list(self.staging.iterdir()))
+
+    def test_unexpected_source_directory_entry_refuses_capture_and_retains_custody(self):
+        self.state.unexpected_source = True
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "capture")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(len(self.state.operations), 1)
+        self.assertEqual(self.state.operations[0][2], "export")
+        self.assertEqual({path.name for path in self.export.iterdir()}, {*_PAYLOAD, "Report.txt"})
+        self.assertFalse(list(self.staging.iterdir()))
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.state.require(self.admission.local.lease)
 
     def test_independent_destination_disagreement_withholds_receipt(self):
         self.state.missing_stable = "import"
