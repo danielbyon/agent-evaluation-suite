@@ -1,6 +1,6 @@
 """Private native positive control. The operator supplies an admitted local base."""
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
 import os
@@ -268,8 +268,8 @@ def _run_role(
             }
             receipt.write()
 
-        with closing(Guest(client, owner._p.local.base_name, name,
-                           on_allocated=record_allocation)) as guest:
+        guest = Guest(client, owner._p.local.base_name, name, on_allocated=record_allocation)
+        try:
             guest.start()
             receipt.snapshot["guest"][role]["state"] = "started"
             receipt.write()
@@ -279,6 +279,14 @@ def _run_role(
             files = placement.observe(guest._invoke(placement.operation, "capture"))
             receipt.snapshot["guest"][role]["state"] = "operation_verified"
             receipt.write()
+        except StageError as primary:
+            guest._close_after_failure(primary)
+            raise
+        except BaseException:
+            guest.close()
+            raise
+        else:
+            guest.close()
         host._active()
         if host._allocated is not None or host.present(client._vm(name)):
             raise StageError("cleanup", cleanup="unverified")

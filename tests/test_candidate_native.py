@@ -433,6 +433,18 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertTrue(self.export.is_dir())
         self.assertTrue(self.staging.is_dir())
 
+    def test_destination_receipt_rejection_survives_guest_teardown_failure(self):
+        self.state.incomplete = True
+        self.state.fail_delete = "import"
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "receipt")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertEqual(len(self.state.launches), 2)
+        self.assertTrue(self.export.is_dir())
+        self.assertTrue(self.staging.is_dir())
+
     def test_failed_final_marker_sync_keeps_workspace_on_hold(self):
         sync = os.fsync
         marker = self.marker
