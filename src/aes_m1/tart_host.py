@@ -580,6 +580,20 @@ class _OwnedTartOps(_OwnedHostObservation):
                 primary.add_note(
                     f"Tart child reap failed ({type(exc).__name__}); cleanup remains unverified."
                 )
+            except BaseException as interrupted:
+                self._tainted = True
+                if primary is not None:
+                    if isinstance(primary, StageError):
+                        primary.cleanup = "unverified"
+                    else:
+                        setattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+                interrupted.cleanup = "unverified"
+                setattr(interrupted, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+                interrupted.add_note(
+                    f"Tart child reap was interrupted ({type(interrupted).__name__}); "
+                    "cleanup remains unverified."
+                )
+                raise
             else:
                 self._inflight = None
             finally:

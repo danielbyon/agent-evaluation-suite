@@ -203,6 +203,38 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(cm.exception.outcome, "compiled")
         self.assertEqual(cm.exception.cleanup, "unverified")
 
+    def test_reap_interruption_survives_post_launch_cleanup_failure(self):
+        from aes_m1.native_swift import _IDENTITY, _TART_REAP_CLEANUP_ATTRIBUTE
+
+        self.tart.fail_delete = True
+        capture_failure = OSError("synthetic capture failure")
+        interruption = KeyboardInterrupt("synthetic reap interruption")
+        setattr(interruption, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+        original_invoke = self.tart.invoke
+
+        def interrupt_identity(args):
+            if args == ("exec", TRIAL, "/bin/sh", "-c", _IDENTITY):
+                try:
+                    raise capture_failure
+                except OSError:
+                    raise interruption
+            return original_invoke(args)
+
+        self.tart.invoke = interrupt_identity
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.guest.start()
+
+        self.assertIs(caught.exception, interruption)
+        self.assertEqual(interruption.stage, "guest_identity")
+        self.assertEqual(interruption.cleanup, "unverified")
+        self.assertIs(interruption.__context__, capture_failure)
+        self.assertTrue(any("Guest teardown also raised StageError at cleanup" in note
+                            for note in interruption.__notes__))
+        self.assertIn(("stop", TRIAL), self.tart.commands)
+        self.assertIn(("delete", TRIAL), self.tart.commands)
+        self.assertIn(TRIAL, self.tart.vms)
+        self.assertIsNone(self.guest._lease)
+
 
     def test_guest_stage_needs_exact_attempt_nonce(self):
         self.tart.nonce_override = "wrong-nonce"

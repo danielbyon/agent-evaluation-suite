@@ -131,6 +131,11 @@ class Guest:
             if cleanup != "unverified":
                 cleanup = None
             raise StageError(stage, cleanup=cleanup) from exc
+        except BaseException as exc:
+            if getattr(exc, _TART_REAP_CLEANUP_ATTRIBUTE, None) == "unverified":
+                exc.stage = stage
+                exc.cleanup = "unverified"
+            raise
         if result.returncode or len(result.stdout) > 4096:
             raise StageError(stage)
         return result.stdout
@@ -190,8 +195,18 @@ class Guest:
             )
             self._close_after_failure(exc)
             raise exc from cause
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except StageError as cleanup:
+                if getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, None) != "unverified":
+                    raise
+                # The host hold can make teardown fail after this interruption.
+                primary.cleanup = "unverified"
+                primary.add_note(
+                    f"Guest teardown also raised {type(cleanup).__name__} at {cleanup.stage}; "
+                    "cleanup remains unverified."
+                )
             raise
 
     def _close_after_failure(self, original: StageError) -> None:

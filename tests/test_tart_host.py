@@ -815,6 +815,38 @@ class LocalObservationTests(LocalObservationFixture):
         child.poll.assert_called_once_with()
         child.stdout.close.assert_called_once_with()
 
+    def test_guest_reap_interruption_reports_unverified_cleanup_and_capture_context(self):
+        from unittest.mock import patch
+        from aes_m1.native_swift import Guest, _TART_REAP_CLEANUP_ATTRIBUTE
+        from aes_m1.tart import _LocalTart
+
+        state, host, trial, child = self._synthetic_guest_capture()
+        primary = OSError("synthetic capture failure")
+        reap_interruption = KeyboardInterrupt("synthetic reap interruption")
+
+        with host:
+            guest = Guest(_LocalTart(self.preboot, state, host), self.preboot.local.base_name, trial)
+            host._guard(True)
+            with (
+                patch.object(host, "_reap", side_effect=reap_interruption),
+                patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary),
+            ):
+                with self.assertRaises(KeyboardInterrupt) as interrupted:
+                    guest.start()
+
+            self.assertIs(interrupted.exception, reap_interruption)
+            self.assertEqual(reap_interruption.stage, "provisioning")
+            self.assertEqual(reap_interruption.cleanup, "unverified")
+            self.assertEqual(getattr(reap_interruption, _TART_REAP_CLEANUP_ATTRIBUTE), "unverified")
+            self.assertIs(reap_interruption.__context__, primary)
+            self.assertEqual(getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE), "unverified")
+            self.assertTrue(host._tainted)
+            self.assertIs(host._inflight, child)
+            self.assertIsNone(host._child)
+            self.assertEqual(os.pread(host._lock, 1, 0), b"1")
+
+        self.assertEqual((self.workspace / ".aes-m1-operation.lock").read_bytes(), b"1")
+
     def test_workspace_stays_marked_until_exact_clone_deletion_and_absence(self):
         import subprocess
         from unittest.mock import Mock, patch
