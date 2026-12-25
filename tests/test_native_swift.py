@@ -235,6 +235,59 @@ class GuestTests(unittest.TestCase):
         self.assertIn(TRIAL, self.tart.vms)
         self.assertIsNone(self.guest._lease)
 
+    def test_run_reap_interruption_survives_cleanup_failure(self):
+        from aes_m1.native_swift import _TART_REAP_CLEANUP_ATTRIBUTE
+
+        self.guest.start()
+        self.tart.fail_delete = True
+        capture_failure = OSError("synthetic capture failure")
+        interruption = KeyboardInterrupt("synthetic reap interruption")
+        setattr(interruption, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+        original_invoke = self.tart.invoke
+
+        def interrupt_build(args):
+            if len(args) == 9 and args[:4] == ("exec", TRIAL, "/bin/sh", "-c"):
+                try:
+                    raise capture_failure
+                except OSError:
+                    raise interruption
+            return original_invoke(args)
+
+        self.tart.invoke = interrupt_build
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.guest.run(Control.SUCCESS)
+
+        self.assertIs(caught.exception, interruption)
+        self.assertEqual(interruption.stage, "transport")
+        self.assertEqual(interruption.cleanup, "unverified")
+        self.assertIs(interruption.__context__, capture_failure)
+        self.assertTrue(any("Guest teardown also raised StageError at cleanup" in note
+                            for note in interruption.__notes__))
+        self.assertIn(("stop", TRIAL), self.tart.commands)
+        self.assertIn(("delete", TRIAL), self.tart.commands)
+        self.assertIn(TRIAL, self.tart.vms)
+        self.assertIsNone(self.guest._lease)
+
+    def test_run_unmarked_interruption_keeps_existing_cleanup_failure_behavior(self):
+        self.guest.start()
+        self.tart.fail_delete = True
+        interruption = KeyboardInterrupt("synthetic unrelated interruption")
+        original_invoke = self.tart.invoke
+
+        def interrupt_build(args):
+            if len(args) == 9 and args[:4] == ("exec", TRIAL, "/bin/sh", "-c"):
+                raise interruption
+            return original_invoke(args)
+
+        self.tart.invoke = interrupt_build
+        with self.assertRaises(StageError) as caught:
+            self.guest.run(Control.SUCCESS)
+
+        self.assertEqual(caught.exception.stage, "cleanup")
+        self.assertEqual(caught.exception.cleanup, "unverified")
+        self.assertFalse(hasattr(interruption, "cleanup"))
+        self.assertIn(TRIAL, self.tart.vms)
+
 
     def test_guest_stage_needs_exact_attempt_nonce(self):
         self.tart.nonce_override = "wrong-nonce"

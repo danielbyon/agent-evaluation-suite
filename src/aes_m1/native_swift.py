@@ -242,8 +242,19 @@ class Guest:
         except StageError as exc:
             self._close_after_failure(exc)
             raise
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except StageError as cleanup:
+                if getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, None) != "unverified":
+                    raise
+                # Preserve the marked reap interruption if the held adapter
+                # prevents the guest teardown from completing.
+                primary.cleanup = "unverified"
+                primary.add_note(
+                    f"Guest teardown also raised {type(cleanup).__name__} at {cleanup.stage}; "
+                    "cleanup remains unverified."
+                )
             raise
 
         # Harbor only receives a reward after the exact guest is gone.
