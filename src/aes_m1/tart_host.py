@@ -565,6 +565,7 @@ class _OwnedTartOps(_OwnedHostObservation):
             primary = exc
             raise
         finally:
+            reap_outcome = None
             try:
                 self._reap(child)
             except (OSError, subprocess.SubprocessError) as exc:
@@ -572,7 +573,8 @@ class _OwnedTartOps(_OwnedHostObservation):
                 # exception stays primary; its note records the reap failure.
                 self._tainted = True
                 if primary is None:
-                    raise StageError("transport", cleanup="unverified") from exc
+                    reap_outcome = StageError("transport", cleanup="unverified")
+                    raise reap_outcome from exc
                 if isinstance(primary, StageError):
                     primary.cleanup = "unverified"
                 else:
@@ -580,6 +582,7 @@ class _OwnedTartOps(_OwnedHostObservation):
                 primary.add_note(
                     f"Tart child reap failed ({type(exc).__name__}); cleanup remains unverified."
                 )
+                reap_outcome = primary
             except BaseException as interrupted:
                 self._tainted = True
                 if primary is not None:
@@ -593,11 +596,20 @@ class _OwnedTartOps(_OwnedHostObservation):
                     f"Tart child reap was interrupted ({type(interrupted).__name__}); "
                     "cleanup remains unverified."
                 )
+                reap_outcome = interrupted
                 raise
             else:
                 self._inflight = None
             finally:
-                child.stdout.close()
+                try:
+                    child.stdout.close()
+                except OSError as close_error:
+                    if reap_outcome is None:
+                        raise
+                    reap_outcome.add_note(
+                        f"Tart child stdout close also failed ({type(close_error).__name__}); "
+                        "reap cleanup remains unverified."
+                    )
 
     def _check_command(self, argv):
         self._active()
