@@ -604,12 +604,18 @@ class _OwnedTartOps(_OwnedHostObservation):
                 try:
                     child.stdout.close()
                 except OSError as close_error:
-                    if reap_outcome is None:
+                    if reap_outcome is not None:
+                        reap_outcome.add_note(
+                            f"Tart child stdout close also failed ({type(close_error).__name__}); "
+                            "reap cleanup remains unverified."
+                        )
+                    elif primary is not None:
+                        primary.add_note(
+                            f"Tart child stdout close also failed ({type(close_error).__name__}); "
+                            "child reaping completed."
+                        )
+                    else:
                         raise
-                    reap_outcome.add_note(
-                        f"Tart child stdout close also failed ({type(close_error).__name__}); "
-                        "reap cleanup remains unverified."
-                    )
 
     def _check_command(self, argv):
         self._active()

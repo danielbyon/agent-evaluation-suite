@@ -473,6 +473,11 @@ def _run_owned_positive_with_receipt(
                     owner._guard(True)
                 except BaseException:
                     raise StageError("cleanup", cleanup="unverified") from finalization_error
+                finalization_error.stage = "cleanup"
+                finalization_error.cleanup = "unverified"
+                finalization_error.add_note(
+                    "Marker finalization failed after cleanup was committed; the reuse hold was restored."
+                )
                 raise
         except StageError as exc:
             if exc.cleanup == "unverified":

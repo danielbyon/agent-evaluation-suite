@@ -844,23 +844,28 @@ class LocalObservationTests(LocalObservationFixture):
 
         state, host, trial, child = self._synthetic_guest_capture()
         primary = OSError("synthetic capture failure")
+        close_failure = OSError("synthetic stdout close failure")
         child.poll.return_value = 0
 
         with host:
             guest = Guest(_LocalTart(self.preboot, state, host), self.preboot.local.base_name, trial)
-            with patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary):
+            with (
+                patch.object(child.stdout, "close", side_effect=close_failure) as close_call,
+                patch("aes_m1.tart_host.selectors.DefaultSelector", side_effect=primary),
+            ):
                 with self.assertRaises(StageError) as failed:
                     guest.start()
 
         self.assertEqual(failed.exception.stage, "provisioning")
         self.assertIsNone(failed.exception.cleanup)
         self.assertIs(failed.exception.__cause__, primary)
+        self.assertTrue(any("stdout close also failed (OSError)" in note for note in primary.__notes__))
         self.assertFalse(hasattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE))
         self.assertFalse(host._tainted)
         self.assertIsNone(host._inflight)
         self.assertIsNone(host._child)
         child.poll.assert_called_once_with()
-        child.stdout.close.assert_called_once_with()
+        close_call.assert_called_once_with()
 
     def test_guest_reap_interruption_reports_unverified_cleanup_and_capture_context(self):
         from unittest.mock import patch

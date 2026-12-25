@@ -71,7 +71,9 @@ class _FixtureHost(_OwnedTartOps):
                 raise OSError("synthetic marker truncate failure")
             if fault == "clear_interrupt":
                 os.ftruncate(self._lock, 0)
-                raise KeyboardInterrupt("synthetic marker clear interruption")
+                interruption = KeyboardInterrupt("synthetic marker clear interruption")
+                self._state.marker_interruption = interruption
+                raise interruption
             if fault in ("restore_write", "restore_sync", "clear_sync"):
                 os.ftruncate(self._lock, 0)
                 raise OSError("synthetic marker clear sync failure")
@@ -158,6 +160,7 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.state.unexpected_source = False
         self.state.marker_fault = None
         self.state.marker_fault_seen = False
+        self.state.marker_interruption = None
         self.state.guard_calls = []
         self.state.payload_modes = []
         self.state.placeholder_mode = None
@@ -385,7 +388,11 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.state.marker_fault = "clear_interrupt"
         with self.assertRaises(KeyboardInterrupt) as interrupted:
             self.transfer()
+        self.assertIs(interrupted.exception, self.state.marker_interruption)
         self.assertEqual(str(interrupted.exception), "synthetic marker clear interruption")
+        self.assertEqual(interrupted.exception.stage, "cleanup")
+        self.assertEqual(interrupted.exception.cleanup, "unverified")
+        self.assertTrue(any("reuse hold was restored" in note for note in interrupted.exception.__notes__))
         self.assertEqual(self.marker.read_bytes(), b"1")
         self.assertFalse(self.export.exists())
         self.assertFalse(self.staging.exists())
