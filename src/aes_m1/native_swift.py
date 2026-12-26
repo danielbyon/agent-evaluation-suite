@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from threading import Lock
-from typing import Protocol
+from typing import Callable, Protocol
 
 _LOCAL_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _BASE_NAME = re.compile(r"aes-m1-base-[a-z0-9]{1,36}")
 _TRIAL_NAME = re.compile(r"aes-m1-trial-[a-f0-9]{32}")
+# The host adapter sets this only when child reaping failed.
+_TART_REAP_CLEANUP_ATTRIBUTE = "_aes_m1_tart_reap_cleanup"
 _IDENTITY = "/usr/bin/uname -s && /usr/bin/uname -m && /usr/bin/id -u"
 _METADATA = """set -eu
 export LC_ALL=C
@@ -108,10 +110,14 @@ class FixtureClient(Protocol):
 class Guest:
     """At most one clone from a named local base, never a registry reference."""
 
-    def __init__(self, client: FixtureClient, base: str, name: str):
+    def __init__(
+        self, client: FixtureClient, base: str, name: str,
+        on_allocated: Callable[[FixtureLease], None] | None = None,
+    ):
         if not _BASE_NAME.fullmatch(base) or not _TRIAL_NAME.fullmatch(name):
             raise StageError("provisioning")
         self._client, self.base, self.name = client, base, name
+        self._on_allocated = on_allocated
         self._lease: FixtureLease | None = None
         self._launch_attempted = False
         self._started_once = False
@@ -121,7 +127,15 @@ class Guest:
         try:
             result = self._client.invoke(args)
         except (OSError, subprocess.SubprocessError) as exc:
-            raise StageError(stage) from exc
+            cleanup = getattr(exc, _TART_REAP_CLEANUP_ATTRIBUTE, None)
+            if cleanup != "unverified":
+                cleanup = None
+            raise StageError(stage, cleanup=cleanup) from exc
+        except BaseException as exc:
+            if getattr(exc, _TART_REAP_CLEANUP_ATTRIBUTE, None) == "unverified":
+                exc.stage = stage
+                exc.cleanup = "unverified"
+            raise
         if result.returncode or len(result.stdout) > 4096:
             raise StageError(stage)
         return result.stdout
@@ -146,6 +160,8 @@ class Guest:
             if lease.name != self.name:
                 raise StageError("provisioning", cleanup="unverified")
             self._lease = lease
+            if self._on_allocated is not None:
+                self._on_allocated(lease)
             self._launch_attempted = True
             self._client.start(lease)
             identity = self._invoke(
@@ -179,8 +195,18 @@ class Guest:
             )
             self._close_after_failure(exc)
             raise exc from cause
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except StageError as cleanup:
+                if getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, None) != "unverified":
+                    raise
+                # The host hold can make teardown fail after this interruption.
+                primary.cleanup = "unverified"
+                primary.add_note(
+                    f"Guest teardown also raised {type(cleanup).__name__} at {cleanup.stage}; "
+                    "cleanup remains unverified."
+                )
             raise
 
     def _close_after_failure(self, original: StageError) -> None:
@@ -216,8 +242,19 @@ class Guest:
         except StageError as exc:
             self._close_after_failure(exc)
             raise
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except StageError as cleanup:
+                if getattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, None) != "unverified":
+                    raise
+                # Preserve the marked reap interruption if the held adapter
+                # prevents the guest teardown from completing.
+                primary.cleanup = "unverified"
+                primary.add_note(
+                    f"Guest teardown also raised {type(cleanup).__name__} at {cleanup.stage}; "
+                    "cleanup remains unverified."
+                )
             raise
 
         # Harbor only receives a reward after the exact guest is gone.

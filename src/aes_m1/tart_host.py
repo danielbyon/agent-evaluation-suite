@@ -21,7 +21,8 @@ import subprocess
 import sys
 import time
 
-from .native_swift import _TRIAL_NAME, FixtureState, StageError
+from .native_swift import _TART_REAP_CLEANUP_ATTRIBUTE, _TRIAL_NAME, FixtureState, StageError
+from .candidate_operations import _NAMES, _Placement, _Role
 from .tart import _ChannelWitness, clone_arguments, launch_arguments, owned_arguments
 from .tart_admission import PrebootMatch, VerifiedNativeInputs, _reserved_workspace
 
@@ -373,7 +374,10 @@ class _OwnedHostObservation:
 
 
 class _OwnedTartOps(_OwnedHostObservation):
-    """An opt-in owned host adapter. No shipped entry point constructs it."""
+    """An opt-in host adapter bound to a verified local provision receipt."""
+
+    _positive: _Placement | None = None
+    _positive_started = False
 
     def __init__(self, preboot, receipt, *, state=None, spawn=subprocess.Popen, clone_file=_force_clone_file):
         super().__init__(preboot, receipt)
@@ -535,38 +539,83 @@ class _OwnedTartOps(_OwnedHostObservation):
             self._tainted = True
             raise
         self._inflight = child
+        primary = None
         try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout, selectors.EVENT_READ)
-                output = bytearray()
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise subprocess.TimeoutExpired(argv, timeout)
-                    data = os.read(child.stdout.fileno(), min(limit + 1 - len(output), 4096))
-                    if not data:
-                        break
-                    output.extend(data)
-                    if len(output) > limit:
-                        raise StageError("transport")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, timeout)
-            return subprocess.CompletedProcess(argv, child.wait(timeout=remaining), output.decode("ascii"), "")
-        except UnicodeError as exc:
-            raise StageError("transport") from exc
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    output = bytearray()
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        data = os.read(child.stdout.fileno(), min(limit + 1 - len(output), 4096))
+                        if not data:
+                            break
+                        output.extend(data)
+                        if len(output) > limit:
+                            raise StageError("transport")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return subprocess.CompletedProcess(argv, child.wait(timeout=remaining), output.decode("ascii"), "")
+            except UnicodeError as exc:
+                raise StageError("transport") from exc
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
+            reap_outcome = None
             try:
                 self._reap(child)
             except (OSError, subprocess.SubprocessError) as exc:
-                # Retain the exact unresolved handle, do not loop or retry by
-                # name, and do not clear the marker when context management ends.
+                # Keep the child and workspace hold when reap fails. A capture
+                # exception stays primary; its note records the reap failure.
                 self._tainted = True
-                raise StageError("transport", cleanup="unverified") from exc
+                if primary is None:
+                    reap_outcome = StageError("transport", cleanup="unverified")
+                    raise reap_outcome from exc
+                if isinstance(primary, StageError):
+                    primary.cleanup = "unverified"
+                else:
+                    setattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+                primary.add_note(
+                    f"Tart child reap failed ({type(exc).__name__}); cleanup remains unverified."
+                )
+                reap_outcome = primary
+            except BaseException as interrupted:
+                self._tainted = True
+                if primary is not None:
+                    if isinstance(primary, StageError):
+                        primary.cleanup = "unverified"
+                    else:
+                        setattr(primary, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+                interrupted.cleanup = "unverified"
+                setattr(interrupted, _TART_REAP_CLEANUP_ATTRIBUTE, "unverified")
+                interrupted.add_note(
+                    f"Tart child reap was interrupted ({type(interrupted).__name__}); "
+                    "cleanup remains unverified."
+                )
+                reap_outcome = interrupted
+                raise
             else:
                 self._inflight = None
             finally:
-                child.stdout.close()
+                try:
+                    child.stdout.close()
+                except OSError as close_error:
+                    if reap_outcome is not None:
+                        reap_outcome.add_note(
+                            f"Tart child stdout close also failed ({type(close_error).__name__}); "
+                            "reap cleanup remains unverified."
+                        )
+                    elif primary is not None:
+                        primary.add_note(
+                            f"Tart child stdout close also failed ({type(close_error).__name__}); "
+                            "child reaping completed."
+                        )
+                    else:
+                        raise
 
     def _check_command(self, argv):
         self._active()
@@ -619,11 +668,35 @@ class _OwnedTartOps(_OwnedHostObservation):
         except OSError:
             return False
 
+    def _check_placement(self):
+        self._positive.check(self._state, self._target.name)
+        with _directory(self._p.workspace / self._positive.directory) as folder:
+            info = os.fstat(folder)
+            if (
+                _id(info) != self._positive.directory_id
+                or not _owned(info, self._p.owner_uid) or stat.S_IMODE(info.st_mode) != 0o700
+            ):
+                raise StageError("native_preflight")
+            # Before launch and before the single fixture operation, the
+            # export must be empty and the import must still match host readback.
+            names = _NAMES if self._positive.role is _Role.DESTINATION else ()
+            if set(os.listdir(folder)) != set(names):
+                raise StageError("native_preflight")
+            for name, expected in zip(names, self._positive.import_stamps, strict=True):
+                with _file(folder, name, self._p.owner_uid) as (fd, actual):
+                    if actual != expected or not _stable(folder, name, fd, actual):
+                        raise StageError("native_preflight")
+
     def launch(self, argv, env, *, pass_fds):
         args = self._check_command(argv)
+        if not self._target_matches() or self._child is not None or len(pass_fds) != 1:
+            raise StageError("transport")
+        expected = launch_arguments(self._target.name, pass_fds[0])
+        if self._positive is not None:
+            self._check_placement()
+            expected = (*expected[:-1], self._positive.share(self._p.workspace), self._target.name)
         if (
-            not self._target_matches() or self._child is not None or len(pass_fds) != 1
-            or args != launch_arguments(self._target.name, pass_fds[0])
+            args != expected
             or not self._anonymous_datagram(pass_fds[0])
             or any(self.present(self._target / name) for name in ("control.sock", *_INCOMPATIBLE_BASE_MARKERS))
         ):
@@ -676,7 +749,10 @@ class _OwnedTartOps(_OwnedHostObservation):
             self._active()
             if self.present(self._target):
                 raise StageError("cleanup", cleanup="unverified")
-            self._guard(False)
+            # Both positive roles share a single operation marker. Only their
+            # controller can clear it after both scratch directories are gone.
+            if self._positive is None:
+                self._guard(False)
             return result
         witness = self._witness
         if (
@@ -685,5 +761,13 @@ class _OwnedTartOps(_OwnedHostObservation):
             or self.identity(self._target / "control.sock", "socket", self._p.owner_uid) != witness.socket_identity
         ):
             raise StageError("transport")
-        owned_arguments(self._state, witness.lease, args)
+        if self._positive is None:
+            owned_arguments(self._state, witness.lease, args)
+        else:
+            self._check_placement()
+            self._positive.authorize(self._state, witness.lease, args)
+            if args == self._positive.operation:
+                if self._positive_started:
+                    raise StageError("transport")
+                self._positive_started = True
         return self._capture(argv, env, timeout, limit)
