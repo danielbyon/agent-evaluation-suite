@@ -428,6 +428,55 @@ class NativePositiveFixtureTests(fixtures.LocalObservationFixture):
         self.assertFalse(self.staging.exists())
         self.assertEqual(len(self.state.launches), 2)
 
+    def test_intermediate_receipt_failure_after_export_removal_is_cleanup(self):
+        original_write = _AttemptReceipt.write
+        failure = OSError("synthetic intermediate receipt failure")
+
+        def fail_export_update(receipt):
+            if receipt.snapshot["scratch"]["export"].get("state") == "removed_verified":
+                raise failure
+            original_write(receipt)
+
+        with patch.object(_AttemptReceipt, "write", fail_export_update):
+            self.assert_pending_cleanup(failure)
+        self.assertFalse(self.export.exists())
+
+    def assert_pending_cleanup(self, failure):
+        with self.assertRaises(StageError) as failed:
+            self.transfer()
+        self.assertEqual(failed.exception.stage, "cleanup")
+        self.assertEqual(failed.exception.cleanup, "unverified")
+        self.assertIs(failed.exception.__cause__, failure)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertNotIn(False, self.state.guard_calls)
+        self.assertTrue(self.staging.exists())
+        evidence = self.evidence_root / f".aes-m1-custody-{_ATTEMPT}.json"
+        snapshot = json.loads(evidence.read_text())
+        self.assertEqual(snapshot["stage"], "scratch_removal_pending")
+        self.assertEqual(snapshot["scratch"]["export"]["state"], "created")
+
+    def test_scratch_removal_identity_failure_is_cleanup(self):
+        failure = StageError("capture")
+        with patch("aes_m1.candidate_native._Scratch.remove", side_effect=failure):
+            self.assert_pending_cleanup(failure)
+        self.assertTrue(self.export.exists())
+
+    def test_scratch_removal_invalid_file_is_cleanup(self):
+        failure = ValueError("synthetic scratch file identity mismatch")
+        with patch("aes_m1.candidate_native._Scratch.remove", side_effect=failure):
+            self.assert_pending_cleanup(failure)
+
+    def test_scratch_removal_interruption_propagates_with_hold(self):
+        interruption = KeyboardInterrupt()
+        with (
+            patch("aes_m1.candidate_native._Scratch.remove", side_effect=interruption),
+            self.assertRaises(KeyboardInterrupt) as failed,
+        ):
+            self.transfer()
+        self.assertIs(failed.exception, interruption)
+        self.assertEqual(self.marker.read_bytes(), b"1")
+        self.assertNotIn(False, self.state.guard_calls)
+
     def test_cleanup_receipt_sync_failure_keeps_marker_before_commit(self):
         original_write = _AttemptReceipt.write
 

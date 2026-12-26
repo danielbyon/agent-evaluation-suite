@@ -446,17 +446,19 @@ def _run_owned_positive_with_receipt(
                 or not client._base_matches()
             ):
                 raise StageError("cleanup", cleanup="unverified")
-            receipt_state.snapshot["stage"] = "scratch_removal_pending"
-            receipt_state.write()
-            export.remove()
-            receipt_state.snapshot["scratch"]["export"]["state"] = "removed_verified"
-            receipt_state.write()
-            staging.remove()
-            receipt_state.snapshot["scratch"]["import"]["state"] = "removed_verified"
-            receipt_state.snapshot["stage"] = "cleanup_verified"
             try:
+                receipt_state.snapshot["stage"] = "scratch_removal_pending"
                 receipt_state.write()
-            except OSError as exc:
+                export.remove()
+                receipt_state.snapshot["scratch"]["export"]["state"] = "removed_verified"
+                receipt_state.write()
+                staging.remove()
+                receipt_state.snapshot["scratch"]["import"]["state"] = "removed_verified"
+                receipt_state.snapshot["stage"] = "cleanup_verified"
+                receipt_state.write()
+            except (OSError, ValueError, StageError) as exc:
+                if isinstance(exc, StageError) and exc.stage == "cleanup" and exc.cleanup == "unverified":
+                    raise
                 raise StageError("cleanup", cleanup="unverified") from exc
             try:
                 owner._guard(False)
