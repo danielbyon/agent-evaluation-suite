@@ -23,6 +23,7 @@ import time
 
 from .native_swift import _TART_REAP_CLEANUP_ATTRIBUTE, _TRIAL_NAME, FixtureState, StageError
 from .candidate_operations import _NAMES, _Placement, _Role
+from .codex_operations import _Ping
 from .tart import _ChannelWitness, clone_arguments, launch_arguments, owned_arguments
 from .tart_admission import PrebootMatch, VerifiedNativeInputs, _reserved_workspace
 
@@ -378,6 +379,7 @@ class _OwnedTartOps(_OwnedHostObservation):
 
     _positive: _Placement | None = None
     _positive_started = False
+    _ping: _Ping | None = None
 
     def __init__(self, preboot, receipt, *, state=None, spawn=subprocess.Popen, clone_file=_force_clone_file):
         super().__init__(preboot, receipt)
@@ -529,10 +531,13 @@ class _OwnedTartOps(_OwnedHostObservation):
     def _capture(self, argv, env, timeout, limit):
         if not 0 < timeout <= 120 or not 0 < limit <= 4096:
             raise StageError("transport")
+        stdin = subprocess.DEVNULL
+        if self._ping is not None and argv[1:2] == ("exec",):
+            stdin = self._ping.stdin_for(argv[1:])
         deadline = time.monotonic() + timeout
         try:
             child = self._spawn(
-                argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                argv, env=env, stdin=stdin, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, shell=False, close_fds=True, umask=0o077,
             )
         except BaseException:
@@ -692,6 +697,11 @@ class _OwnedTartOps(_OwnedHostObservation):
         if not self._target_matches() or self._child is not None or len(pass_fds) != 1:
             raise StageError("transport")
         expected = launch_arguments(self._target.name, pass_fds[0])
+        if self._ping is not None:
+            if (type(self._ping) is not _Ping or self._positive is not None
+                    or self._ping.lease is None or self._ping.lease.name != self._target.name):
+                raise StageError("native_preflight")
+            self._state.require(self._ping.lease)
         if self._positive is not None:
             self._check_placement()
             expected = (*expected[:-1], self._positive.share(self._p.workspace), self._target.name)
@@ -749,9 +759,8 @@ class _OwnedTartOps(_OwnedHostObservation):
             self._active()
             if self.present(self._target):
                 raise StageError("cleanup", cleanup="unverified")
-            # Both positive roles share a single operation marker. Only their
-            # controller can clear it after both scratch directories are gone.
-            if self._positive is None:
+            # The private controllers own the marker until final reconciliation.
+            if self._positive is None and self._ping is None:
                 self._guard(False)
             return result
         witness = self._witness
@@ -761,6 +770,13 @@ class _OwnedTartOps(_OwnedHostObservation):
             or self.identity(self._target / "control.sock", "socket", self._p.owner_uid) != witness.socket_identity
         ):
             raise StageError("transport")
+        if self._ping is not None:
+            if type(self._ping) is not _Ping or self._positive is not None:
+                raise StageError("transport")
+            with self._ping.dispatch(self._state, witness.lease, args):
+                result = self._capture(argv, env, timeout, limit)
+                self._ping.confirm(args, result)
+                return result
         if self._positive is None:
             owned_arguments(self._state, witness.lease, args)
         else:

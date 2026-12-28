@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .candidate_operations import _Placement
     from .tart_admission import PrebootMatch
 
+from .codex_operations import _Ping
 from .native_swift import (
     _BASE_NAME, _IDENTITY, _METADATA, _TRIAL_NAME, Control, FixtureLease, FixtureState,
     StageError, fixture_driver, fixture_source,
@@ -148,6 +149,7 @@ class _LocalTart:
     """Internal fixed-fixture lifecycle. Only a separately admitted host may wire it."""
 
     _positive: _Placement | None = None
+    _ping: _Ping | None = None
 
     def __init__(self, preboot: PrebootMatch, state: FixtureState, host: _HostTartOps):
         self._preboot, self._state, self._host = preboot, state, host
@@ -256,6 +258,11 @@ class _LocalTart:
         control = path / "control.sock"
         if self._process is not None or self._host.present(control):
             raise StageError("transport")
+        if self._ping is not None:
+            if (type(self._ping) is not _Ping or self._positive is not None
+                    or self._ping is not getattr(self._host, "_ping", None)):
+                raise StageError("native_preflight")
+            self._ping.bind(self._state, lease)
         network = _DiscardPeer()
         network.__enter__()
         self._network = network
@@ -297,12 +304,17 @@ class _LocalTart:
             or self._channel is None or self._identity(path / "control.sock", "socket") != self._channel
         ):
             raise StageError("guest_identity")
-        if self._positive is None:
+        if self._ping is not None:
+            if self._positive is not None:
+                raise StageError("transport")
+            self._ping.authorize(self._state, lease, args)
+            allowed = args
+        elif self._positive is None:
             allowed = owned_arguments(self._state, lease, args)
         else:
             self._positive.authorize(self._state, lease, args)
             allowed = args
-        identity_probe = allowed[4] == _IDENTITY
+        identity_probe = allowed == ("exec", lease.name, "/bin/sh", "-c", _IDENTITY)
         if not identity_probe and not self._guest_verified:
             raise StageError("guest_identity")
         result = self._run(allowed, timeout=90, control=path / "control.sock")
@@ -337,9 +349,8 @@ class _LocalTart:
         if self._process is not None and self._process.poll() is None:
             raise StageError("cleanup", cleanup="unverified")
         args = owned_arguments(self._state, lease, ("delete", lease.name))
-        # A positive role retains its reservation through Guest.close's final
-        # inventory check. Its controller releases it after verified absence.
-        if self._positive is None:
+        # Both private controllers retain the lease through the final inventory check.
+        if self._positive is None and self._ping is None:
             self._state.release(lease)
         self._lease = None
         if self._run(args).returncode or self._host.present(path):
